@@ -71,10 +71,11 @@ extern int pic_mode;   // 1 = 图片模式（画面归图片所有）
 extern int pair_mode;  // 1 = 配对页模式（保持广播 + 每 30 秒重刷二维码）
 extern int clock_synced; // 1 = 已经对过时（收到过 0x91）
 
-/* 配对页模式下二维码重刷周期（秒）。跟「刚刷完固件」的节奏一致：30 秒一轮。
- * 注意墨水屏全刷一次约 2 秒，30 秒一刷会看到规律性闪一下，这是正常的。 */
-#define QR_REFRESH_SECONDS  30
-#define QR_REFRESH_TICKS    (QR_REFRESH_SECONDS*100)   /* app_easy_timer 单位 10ms */
+/* 配对页模式下二维码重刷周期（秒）。
+ * 30 秒太密：墨水屏全刷一次约 2 秒，屏幕会规律性闪一下，太吵。
+ * 300 秒（5 分钟）够用 —— 二维码本来就是静态的，重刷只是给个「还活着」的反馈 + 清残影。 */
+#define QR_REFRESH_SECONDS  300
+#define QR_REFRESH_TICKS    (QR_REFRESH_SECONDS*100)   /* app_easy_timer 单位 10ms，上限 65535 → 655 秒 */
 
 /* 时钟是否还没对过时。必须用 clock_synced，不能用 year ——
  * year 的初值就是 2025，上电即「像已对时」，会导致二维码只闪一次就变 0:00 时钟 */
