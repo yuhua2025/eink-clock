@@ -1044,16 +1044,8 @@ void clock_draw(int flags)
 
 	/* --- 顶行：日期 + 星期 + 温度 + 电池，作为一组居中 --- */
 	select_font(lt->font_char);
-	if(h24_format){
-		sprintf(tbuf, "%04d-%02d-%02d 星期%s %d℃",
-				year, month+1, date+1, wday_str[wday], tempreture);
-	}else{
-		/* 12 小时制：省掉年份（12-13），保住温度，末尾加 AM/PM。
-		 * 大时间那行 5 个字占 200/212 完全没有空隙，后缀只能借顶行；
-		 * 整组宽度实测 155、左右留白 18，见 界面效果图_v7_12小时制方案.png */
-		sprintf(tbuf, "%02d-%02d 星期%s %d℃ %s",
-				month+1, date+1, wday_str[wday], tempreture, hour<12? "AM" : "PM");
-	}
+	sprintf(tbuf, "%04d-%02d-%02d 星期%s %d℃",
+			year, month+1, date+1, wday_str[wday], tempreture);
 	{
 		int tw = text_width(tbuf);
 		int total = tw + 6 + 14;		/* 文字 + 间隙 + 电池图标(12+2) */
@@ -1065,19 +1057,40 @@ void clock_draw(int flags)
 		draw_batt(x0 + tw + 6, lt->y[0] + 3);
 	}
 
-	/* --- 中间：超大时间 --- */
-	/* 71px/字距-1：整串 advance 和 207，墨迹 200。按 advance 居中（非墨迹居中），
-	 * 数字位置不随分钟跳动；实测全部 1440 个时间左右留白最小 4/3px。*/
-	select_font(lt->font_dseg);
+	/* --- 中间：超大时间 ---
+	 * 24 制：71px 满宽居中（advance 207，墨迹 200，左右 8/4px）。
+	 * 12 制：右侧要放「上午/下午/晚上」，71px 的 5 个字占 200px 已无空隙，
+	 *       所以改用 62px 字库（5 字 advance 180）+ 右侧 14px 角标。 */
 	if(h24_format){
+		select_font(lt->font_dseg);
 		sprintf(tbuf, "%02d:%02d", hour, minute);
+		draw_text_center(0, lt->xres, lt->y[3], tbuf, BLACK);
 	}else{
+		const char *ap = (hour < 12) ? "上午" : (hour < 18) ? "下午" : "晚上";
 		int hh = hour % 12;
+		int twb, lw, gap, x;
+
 		if(hh == 0)
 			hh = 12;			/* 0 点与 12 点都显示 12 */
-		sprintf(tbuf, "%d:%02d", hh, minute);	/* 12 小时制不补前导零 */
+
+		select_font(2);
+		sprintf(tbuf, "%d:%02d", hh, minute);
+		twb = text_width(tbuf);
+
+		select_font(3);
+		lw = text_width((char*)ap);
+
+		/* "12:35" = 180 + 角标 28 = 208，间隙只能在 6 → 2 之间让，否则会顶出右边界 */
+		gap = (twb + 6 + lw <= lt->xres) ? 6 : 2;
+		x = (lt->xres - (twb + gap + lw))/2;
+		if(x < 0)
+			x = 0;
+
+		select_font(2);
+		draw_text(x, 5, tbuf, BLACK);			/* 墨迹 29..74，与 24 制光学中心一致 */
+		select_font(3);
+		draw_text(x + twb + gap, 44, (char*)ap, BLACK);
 	}
-	draw_text_center(0, lt->xres, lt->y[3], tbuf, BLACK);
 
 	/* --- 底行：乙巳蛇年四月初四  4天后立夏 --- */
 	select_font(lt->font_char);

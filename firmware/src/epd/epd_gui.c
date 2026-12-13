@@ -139,12 +139,17 @@ void draw_qr_code(
 
 #include "sfont.h"
 #include "font_bigtime.h"
+#include "font_bigtime62.h"
+#include "font_label14.h"
 
-// 本板 212x104 只用两套字：小字（冬青黑体 14px，259 字符）+ 超大时间（Arial Black 40px）
+// 本板 212x104 用四套字：小字（冬青黑体 14px）、超大时间 71px（24 制）、
+// 大时间 62px（12 制，右侧要给「上午/下午/晚上」腾地方）、角标 14px（4 个汉字）
 // font50/font66/sfont16 仅供其他尺寸面板，已从工程剔除以腾出 flash
-const u8 *font_list[2] = {
+const u8 *font_list[4] = {
 	sfont,          // 0 小字（中文/数字/ASCII/℃）
-	F_BIGTIME,      // 1 超大时间（10 数字 + 冒号，墨高 40）
+	F_BIGTIME,      // 1 超大时间 71px（24 小时制）
+	F_BIGTIME62,    // 2 大时间 62px（12 小时制，留右侧放角标）
+	F_LABEL14,      // 3 角标：上午/下午/晚上
 };
 
 const u8 *current_font = (u8*)sfont;
