@@ -100,6 +100,8 @@ void user_app_on_db_init_complete( void );
 void user_app_before_sleep(void);
 
 void app_clock_timer_restart(void);
+void clock_timer_stop(void);          /* 停时钟定时器（含句柄置空） */
+void adv_drive_stop(void);            /* 停广播驱动定时器（退出配对页时必须调用） */
 
 void clock_fixup_set(int diff_sec, int minutes);
 

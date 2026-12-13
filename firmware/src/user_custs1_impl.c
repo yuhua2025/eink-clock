@@ -207,9 +207,20 @@ int pair_mode = 0;
 extern void qr_timer_stop(void);
 extern void qr_timer_start(void);
 extern void adv_drive_start(void);
+extern void adv_drive_stop(void);
 extern int  app_connection_idx;
 extern void user_app_adv_start(void);
 extern void evt_log(u32 code, u32 arg);
+
+/* 退出配对页的统一收尾：停二维码定时器 + 停广播驱动定时器。
+ * 早先只停 qr_timer，adv_drive 会一直空转（每 15 秒唤醒 + 永久占一个
+ * app_easy_timer 槽），2026-12-13 修。 */
+static void leave_pair_mode(void)
+{
+	pair_mode = 0;
+	qr_timer_stop();
+	adv_drive_stop();
+}
 
 
 //GUIQRLB
@@ -449,6 +460,8 @@ int clock_update(int inc)
 
 void clock_set(uint8_t *buf)
 {
+	int lm;
+
 	year   = buf[1] + buf[2]*256;
 	month  = buf[3];
 	date   = buf[4]-1;
@@ -460,14 +473,39 @@ void clock_set(uint8_t *buf)
 	l_month= buf[10];
 	l_date = buf[11]-1;
 
+	/* ★ 范围钳制：BLE 写进来的数据一律不可信 ★
+	 * clock_draw() 里这几项都是**数组下标**：
+	 *     wday_str[wday]        7 项   （0..6）
+	 *     lday_str_lo[l_month&0x7f]  13 项（0..12，0x80 位是闰月标志）
+	 *     lday_str_hi[l_date/10]     5 项（0..4）
+	 *     lday_str_lo[l_date%10]     10 项
+	 * 这些是 char* 数组，越界读到的是野指针，sprintf 一解引用就是
+	 * HardFault（Cortex-M0 没有 MPU，越界读直接跑飞，表现为死机/花屏）。
+	 * 正常网页发的数据没问题，但缓存的老网页、第三方 BLE 工具、
+	 * 或协议字段错位都会踩到，所以这里一律夹到合法区间。
+	 * 2026-12-13 静态审查发现。 */
+	if(year   < 2020 || year   > 2099) year   = 2025;
+	if(month  < 0    || month  > 11)   month  = 0;
+	if(date   < 0    || date   > 30)   date   = 0;
+	if(hour   < 0    || hour   > 23)   hour   = 0;
+	if(minute < 0    || minute > 59)   minute = 0;
+	if(second < 0    || second > 59)   second = 0;
+	if(wday   < 0    || wday   > 6)    wday   = 0;
+	if(l_year < 0    || l_year > 99)   l_year = 0;
+	if(l_date < 0    || l_date > 29)   l_date = 0;
+
+	/* 农历月：低 7 位是月号（0..11），最高位是闰月标志，要保留 */
+	lm = l_month & 0x7f;
+	if(lm > 11) lm = 0;
+	l_month = (l_month & 0x80) | lm;
+
 	get_holiday();
 
 	cal_minute = 0;
 
-	/* 对过时了：退出配对页模式，停掉二维码周期刷新 */
+	/* 对过时了：退出配对页模式，停掉二维码周期刷新 + 广播驱动定时器 */
 	clock_synced = 1;
-	pair_mode    = 0;
-	qr_timer_stop();
+	leave_pair_mode();
 
 	app_clock_timer_restart();
 }
@@ -573,6 +611,40 @@ static char *lday_str_hi[] = {"初", "十", "廿", "二", "三"};
 
 static int epd_wait_state;
 static timer_hnd epd_wait_hnd;
+
+/* ---------------------------------------------------------------------------
+ * 画屏互斥：一帧还没刷完时，把新的绘制请求挂起，等这一帧收尾后再画。
+ *
+ * 原来每次画屏都直接覆盖 epd_wait_hnd —— 上一帧的 epd_wait_timer 还在排队，
+ * 句柄却丢了，于是两条等待链并行，各自都会执行
+ *     epd_temp() + epd_cmd1(0x10,0x01) + epd_power(0) + epd_hw_close()
+ * 而且新的一帧会在屏幕还在 busy 的时候硬发 epd_init()/epd_screen_update()，
+ * 结果是花屏 / 半屏 / 残影。
+ *
+ * 典型触发场景（都不罕见）：
+ *   - 点「显示配对页」正好赶上整分钟的时钟刷新（屏幕要刷约 2 秒）
+ *   - 二维码 5 分钟定时器与 BLE 侧画屏撞上
+ *   - 对时(0x91) 时上一次刷新还没结束
+ *
+ * 这里改成「挂起 + 等空闲再画」，只保留一条链，2026-12-13 修。
+ * ------------------------------------------------------------------------ */
+#define DRAW_PEND_NONE   0
+#define DRAW_PEND_QR     1
+#define DRAW_PEND_CLOCK  2
+#define DRAW_PEND_LB     3
+static int draw_pending = DRAW_PEND_NONE;
+static int draw_pending_flags = 0;      /* clock_draw 的参数 */
+
+/* 供 epd_wait_timer 延迟重绘用（定义在本文件后面） */
+void QR_draw(void);
+void LB_draw(void);
+void clock_draw(int flags);
+
+/* 屏幕是否正忙（上一帧还没收尾） */
+static int epd_drawing(void)
+{
+	return (epd_wait_hnd != EASY_TIMER_INVALID_TIMER);
+}
 
 typedef struct {
     char *name;
@@ -887,12 +959,32 @@ static void epd_wait_timer(void)
         epd_hw_close();
         // 设置系统进入扩展睡眠模式
         arch_set_sleep_mode(ARCH_EXT_SLEEP_ON);
+
+        /* 这一帧收尾了，看看有没有被挂起的绘制请求。
+         * 此时 epd_wait_hnd 已经是 INVALID，各 draw 函数不会再被自己挡住。 */
+        if(draw_pending != DRAW_PEND_NONE){
+            int what = draw_pending;
+            draw_pending = DRAW_PEND_NONE;
+            if(what == DRAW_PEND_QR){
+                QR_draw();
+            }else if(what == DRAW_PEND_CLOCK){
+                clock_draw(draw_pending_flags);
+            }else if(what == DRAW_PEND_LB){
+                LB_draw();
+            }
+        }
     }
 }
 
 
 void QR_draw()
 {
+	/* 上一帧还没刷完 → 挂起，等 epd_wait_timer 收尾后再画（避免花屏） */
+	if(epd_drawing()){
+		draw_pending = DRAW_PEND_QR;
+		return;
+	}
+
 	// 此处添加QR码绘制逻辑
 	epd_hw_open();
 
@@ -942,6 +1034,12 @@ void QR_draw()
 
 void LB_draw()
 {
+	/* 上一帧还没刷完 → 挂起，等 epd_wait_timer 收尾后再画（避免花屏） */
+	if(epd_drawing()){
+		draw_pending = DRAW_PEND_LB;
+		return;
+	}
+
 	// 此处添加低电压码的绘制逻辑
 	epd_hw_open();
 
@@ -1094,6 +1192,14 @@ void clock_draw(int flags)
 		return;
 	}
 
+	/* 上一帧还没刷完 → 挂起（记住 flags），等 epd_wait_timer 收尾后再画。
+	 * 直接覆盖 epd_wait_hnd 会让两条等待链并行，屏幕花屏。 */
+	if(epd_drawing()){
+		draw_pending = DRAW_PEND_CLOCK;
+		draw_pending_flags = flags;
+		return;
+	}
+
 	epd_hw_open();
 
 	epd_update_mode(flags&3);
@@ -1226,8 +1332,7 @@ void user_svc1_ctrl_wr_ind_handler(ke_msg_id_t const msgid,
         adv_drive_start();		/* 每 15 秒确认广播还活着，掉线自动拉起 */
     }else if(param->value[0]==0x02){
         pic_mode  = 0;
-        pair_mode = 0;
-        qr_timer_stop();
+        leave_pair_mode();		/* 停 qr_timer + adv_drive */
         clock_draw(DRAW_BT|UPDATE_FAST);
     }
 }
@@ -1250,12 +1355,17 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
                                       ke_task_id_t const src_id)
 {
 	if(param->value[0]==0x91){
+		/* 对时包必须满 12 字节（opcode + 11 项），短包直接丢弃，
+		 * 否则 clock_set() 会读到未写入的垃圾值 */
+		if(param->length < 12){
+			printk("Clock set: short packet %d\n", param->length);
+			return;
+		}
 		// 设置时钟
 		clock_set((uint8_t*)param->value);
 		// 退出图片模式/配对页模式，恢复时钟显示
 		pic_mode = 0;
-		pair_mode = 0;
-		qr_timer_stop();
+		leave_pair_mode();
 		// 更新显示（带蓝牙图标，快速更新模式）
 		clock_draw(DRAW_BT|UPDATE_FAST);
 		// 打印当前时间信息
@@ -1265,8 +1375,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 		h24_format = !h24_format;
 		/* 图片模式下周期刷新被暂停，不退出这个模式的话切了也看不见任何变化 */
 		pic_mode = 0;
-		pair_mode = 0;
-		qr_timer_stop();
+		leave_pair_mode();
 		clock_draw(DRAW_BT|UPDATE_FAST);
 	}else if(param->value[0]==0x92){
 		int diff_sec;
@@ -1276,13 +1385,26 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 		printk("Calibration: %02x\n", diff_sec);
 		clock_fixup_set(diff_sec, cal_minute);
 		cal_minute = 0;
-	}else if(param->value[0]==0xa4){
-		// 图片分页数据（必须在 OTA 的 0xa0+ 判断之前）
-		pair_mode = 0;			/* 画面归图片所有，别再周期刷二维码 */
-		qr_timer_stop();
+	}else if(param->value[0]==0xa4 && param->length > 2){
+		/* 图片分页数据。
+		 * ★ 必须带 length>2 的判断 ★
+		 * 0xa4 同时是 OTA 的「传输结束」命令（单字节，length==1）。
+		 * 早先这里只判 value[0]==0xa4 就吃掉，OTA 的结束命令永远到不了
+		 * ota_handle()，于是 ota_state 卡在非 0：
+		 *   - clock_draw() 里 `if(ota_state) return;` → 时钟永远不刷新
+		 *   - arch_set_sleep_mode(ARCH_SLEEP_OFF) 永远生效 → 功耗暴增
+		 * 图片包最小也有 2+1=3 字节（末页最短 66 字节），所以 >2 不会误伤。
+		 * 2026-12-13 静态审查发现。 */
+		leave_pair_mode();		/* 画面归图片所有，别再周期刷二维码 */
 		pic_handle((u8*)param->value, param->length);
 	}else if(param->value[0]>=0xa0){
-		// 处理OTA升级命令
+		// 处理OTA升级命令（含 0xa4 = 传输结束）
+		if(param->value[0]==0xa0){
+			/* OTA 期间别让二维码定时器抢屏幕（每 5 分钟一次全刷会拖慢
+			 * BLE 分页写入），也把广播驱动停掉省点事 */
+			leave_pair_mode();
+			pic_mode = 0;
+		}
 		ota_handle((u8*)param->value);
     }
 }

@@ -28,6 +28,7 @@
 #include "gattc_task.h"              // GATT客户端任务相关定义
 #include "gap.h"                     // GAP层相关定义
 #include "app_easy_timer.h"          // 应用层定时器功能
+#include "app_easy_gap.h"            // 广播启动/停止（含 advertise_with_timeout_stop）
 #include "user_peripheral.h"         // 本文件接口声明
 #include "user_custs1_impl.h"        // 自定义服务1实现
 #include "user_custs1_def.h"         // 自定义服务1定义
@@ -61,6 +62,7 @@ int clock_fixup_value;                         // 时钟修正值
 int clock_fixup_count;                         // 时钟修正计数器
 static int first_timer_trigger = 0;            // 标志：是否为第一次定时器触发（用于整分钟对齐）
 static int first_update_seconds = 0;           // 第一次触发时需要更新的秒数
+static int low_batt_cnt = 0;                   // 连续低电量次数（去抖，连续 3 次才判低电量）
 
 // EPD版本信息（volatile确保不被优化，用于版本检测）
 const volatile u32 epd_version[3] = {0xF9A51379, ~0xF9A51379, EPD_VERSION};
@@ -190,21 +192,40 @@ static void adv_drive_cb(void)
 {
 	adv_drive_used = EASY_TIMER_INVALID_TIMER;
 
-	if(pair_mode && app_connection_idx == -1){
+	/* 已退出配对页：**必须停掉，不能再续期**。
+	 * 早先这里是无条件自我续期的，退出配对页后定时器就永远空转：
+	 *   - 每 15 秒唤醒一次 CPU（白白费电）
+	 *   - 永久占着 app_easy_timer 的 1 个槽（整个池子只有 10 个）
+	 * 所以现在只要不是配对页模式就直接退出，不再续期。 */
+	if(!pair_mode)
+		return;
+
+	if(app_connection_idx == -1){
 		EVT(EVT_ADV_DRIVE, 0);
 		adv_state = 0;			/* 不信任这个标志，直接重发 */
 		user_app_adv_start();
 	}
-	/* 不配对页模式时不驱动，省电；退出配对页后定时器自己会空转，无害 */
 
 	adv_drive_used = app_easy_timer(ADV_DRIVE_TICKS, adv_drive_cb);
 }
 
 void adv_drive_start(void)
 {
-	if(adv_drive_used != EASY_TIMER_INVALID_TIMER)
+	if(adv_drive_used != EASY_TIMER_INVALID_TIMER){
 		app_easy_timer_cancel(adv_drive_used);
+		adv_drive_used = EASY_TIMER_INVALID_TIMER;
+	}
 	adv_drive_used = app_easy_timer(ADV_DRIVE_TICKS, adv_drive_cb);
+}
+
+/* 退出配对页（对时 / 切制式 / 传图 / 恢复时钟 / OTA）时必须调用，
+ * 否则驱动定时器会一直空转占槽。 */
+void adv_drive_stop(void)
+{
+	if(adv_drive_used != EASY_TIMER_INVALID_TIMER){
+		app_easy_timer_cancel(adv_drive_used);
+		adv_drive_used = EASY_TIMER_INVALID_TIMER;
+	}
 }
 
 /*
@@ -426,17 +447,27 @@ static void app_clock_timer_cb(void)
 		return;
 	}
 
-    // 如果是快速更新，更新ADC数据,若电量不足则不继续执行任务
-	if(flags==4){
-		adc1_update();
-		//ADC电压小于2.6V
-        if(adcval<1360){
-					//绘制低电量图标
-            LB_draw();
-					//清除定时器唤醒任务
-					app_easy_timer_cancel(app_clock_timer_used);
-            return;
-        }
+	/* ★ 每分钟采样一次电池电压 ★
+	 * 原版这里写的是 if(flags==4)，但 flags 在这一行恒为 UPDATE_FLY(=2)，
+	 * 条件永远不成立 —— 于是 adcval 只在 user_app_on_db_init_complete() 里
+	 * 被采过一次，之后再也不更新。后果：
+	 *   1. 电池图标永远显示「开机那一刻」的电量，看着像卡住了；
+	 *   2. 低电量保护（LB_draw + 停时钟）从来没执行过，电池耗尽直接掉电。
+	 * 2026-12-13 静态审查发现（上游遗留 bug）。 */
+	adc1_update();
+
+	/* 低电量判定要连续 3 次（3 分钟）都低才动手：
+	 * 墨水屏刷新瞬间电流很大，单次采样容易被拉低，一次误判就会把时钟
+	 * 永久停掉（要重启才能恢复），所以加个连续计数去抖。 */
+	if(adcval < 1360){
+		if(++low_batt_cnt >= 3){
+			low_batt_cnt = 0;
+			LB_draw();				/* 绘制低电量二维码 */
+			clock_timer_stop();		/* 停时钟，等充电/换电池 */
+			return;
+		}
+	}else{
+		low_batt_cnt = 0;
 	}
 
 	if(stat>=3){
@@ -463,9 +494,22 @@ static void app_clock_timer_cb(void)
  *        计算到下一个整分钟的剩余秒数，设置定时器使其在整分钟时触发
  ****************************************************************************************
  */
+/* 停掉时钟定时器。
+ * 注意：取消后必须把句柄置 INVALID —— app_easy_timer 的槽位是「从 0 号开始
+ * 找第一个空位」复用的，留着旧句柄不置空，等槽位被别的定时器（qr_timer /
+ * adv_drive / epd_wait）拿走以后，这个「野句柄」就会指向别人，再 cancel 一次
+ * 就把别人的定时器静默杀掉 —— 症状是「莫名其妙又不广播了 / 二维码不刷了」。 */
+void clock_timer_stop(void)
+{
+	if(app_clock_timer_used != EASY_TIMER_INVALID_TIMER){
+		app_easy_timer_cancel(app_clock_timer_used);
+		app_clock_timer_used = EASY_TIMER_INVALID_TIMER;
+	}
+}
+
 void app_clock_timer_restart(void)
 {
-	app_easy_timer_cancel(app_clock_timer_used); // 取消当前定时器
+	clock_timer_stop();		// 取消当前定时器（含句柄置空，避免野句柄）
 	
 	// 计算到下一个整分钟的剩余秒数
 	int remaining_seconds = (second == 0) ? 60 : (60 - second);
@@ -572,6 +616,17 @@ void user_app_adv_start(void)
 		 * CANCEL，第二次起广播会被丢掉，adv_state 就永远卡在 1，设备再也
 		 * 广播不出去（2026-12-13 实测：g_adv_restart 只涨了 1 就停住）。
 		 * 配对页本来就是临时状态，直接永久广播最省事，也最不容易卡。 */
+
+		/* ★ 必须先取消 SDK 的广播超时定时器 ★
+		 * 从时钟模式（with_timeout_start，30 秒）切到配对页时，
+		 * app_easy_timer 里那个 adv_timer_id 还在排队，而
+		 * app_easy_gap_undirected_advertise_start() 只管发广播、**不管取消它**。
+		 * 于是最多 30 秒后 app_easy_gap_advertise_stop_handler 会执行
+		 *     app_easy_gap_advertise_stop()  →  发 GAPM_CANCEL
+		 * 把刚起来的永久广播**强行掐掉**，要等 adv_drive 15 秒后才重新拉起。
+		 * 表现就是：点「显示配对页」后短时间内能搜到，过一会儿又搜不到，
+		 * 反复如此（每 30 秒被掐一次）。2026-12-13 定位。 */
+		app_easy_gap_advertise_with_timeout_stop();
 		app_easy_gap_undirected_advertise_start();
 	}else{
 		app_easy_gap_undirected_advertise_with_timeout_start(user_default_hnd_conf.advertise_period, NULL);
