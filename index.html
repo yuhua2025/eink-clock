@@ -43,6 +43,10 @@
   #log b{color:#e6e8ec;font-weight:600}
   .hint{font-size:12px;color:#6f7889;margin-top:8px;line-height:1.6}
   .hide{display:none}
+  .dwarn{background:#3b1414;border:1px solid #7f1d1d;border-radius:12px;padding:12px 14px;
+         color:#fca5a5;font-size:13px;line-height:1.7;margin-bottom:12px}
+  .dwarn b{color:#fecaca}
+  .dwarn small{display:block;color:#b98b8b;font-size:11.5px;margin-top:4px}
   .chk{display:flex;align-items:center;gap:8px;font-size:13px;color:#8b93a1;margin-bottom:10px}
   .chk input{width:18px;height:18px;accent-color:#2563eb}
 
@@ -63,6 +67,11 @@
 </head>
 <body>
 <div class="wrap">
+  <div id="dwarn" class="dwarn hide">
+    <b>你正在用「桌面版网站」模式打开</b><br>
+    这个页面是给手机写的，桌面模式会把视口强行拉到 980px 再整体缩小，所以字看着特别小、按钮也点不准。
+    <small>关掉方法：点浏览器右上角菜单 → 取消勾选「桌面版网站 / Request desktop site」→ 刷新本页</small>
+  </div>
   <h1>墨水屏时钟控制台</h1>
   <div class="sub">需要 Chrome / Edge（Web Bluetooth 仅这些浏览器支持）</div>
 
@@ -129,18 +138,33 @@ let busy = false;
 const $ = id => document.getElementById(id);
 
 /* BLE 写入封装：任何写入都带超时，避免个别机型 writeValueWithResponse 不回调时
- * 整个界面卡在“忙”状态，按钮全灰。失败再退回 writeValue。 */
+ * 整个界面卡在“忙”状态，按钮全灰。
+ * 按特征自己声明的属性选写入方式，超时后再退一次无响应写入。 */
 const withTimeout = (p, ms, tag) => Promise.race([
   p, new Promise((_, rej) => setTimeout(() => rej(new Error(tag + ' 超时')), ms))
 ]);
 
+function rawWrite(ch, buf) {
+  const p = ch.properties || {};
+  if (p.write && ch.writeValueWithResponse) return ch.writeValueWithResponse(buf);
+  if (p.writeWithoutResponse) {
+    return ch.writeValueWithoutResponse ? ch.writeValueWithoutResponse(buf)
+                                        : ch.writeValue(buf);
+  }
+  return ch.writeValue(buf);
+}
+
 async function writeChar(ch, buf, tag) {
   if (!ch) throw new Error('特征未就绪');
-  if (ch.writeValueWithResponse) {
-    try { return await withTimeout(ch.writeValueWithResponse(buf), 8000, tag); }
-    catch (e) { if (!/超时/.test(e.message)) throw e; console.log(tag, 'withResponse 超时，退回 writeValue'); }
+  try {
+    return await withTimeout(rawWrite(ch, buf), 8000, tag);
+  } catch (e) {
+    if (!/超时/.test(e.message)) throw e;
+    const p = ch.properties || {};
+    if (!p.writeWithoutResponse || !ch.writeValueWithoutResponse) throw e;
+    log(tag + ' 回车超时，改发无响应写入（ACK 可能丢但不影响生效）');
+    return await withTimeout(ch.writeValueWithoutResponse(buf), 8000, tag);
   }
-  return await withTimeout(ch.writeValue(buf), 8000, tag);
 }
 const log = (msg, cls) => {
   const t = new Date().toTimeString().slice(0, 8);
@@ -167,6 +191,9 @@ async function connect() {
     longValue = await service.getCharacteristic(CH_LONG);
     ctrlPoint = await service.getCharacteristic(CH_CTRL);
     const adc = await service.getCharacteristic(CH_ADC);
+    const pr = longValue.properties || {};
+    log('通道属性 0xFF01 write=' + !!pr.write + ' 无响应写=' + !!pr.writeWithoutResponse
+        + ' read=' + !!pr.read + ' 长度 ' + (pr.value ? pr.value.byteLength : '?'));
 
     const v = await adc.readValue();
     $('v-volt').textContent = (v.getUint16(0, true) / 1000).toFixed(2) + ' V';
@@ -410,6 +437,19 @@ $('v-sys').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false 
 
 log('视口 ' + innerWidth + '×' + innerHeight + '  DPR ' + (window.devicePixelRatio || 1)
     + '  字号 ' + getComputedStyle(document.body).fontSize);
+
+/* 桌面版网站检测：安卓 Chrome 勾了「桌面版网站」会把视口强行拉到 980px，
+ * 但 screen.width 仍是手机物理宽度 —— 这两个数打架就是桌面模式。
+ * ?dm=1 / ?dm=0 可在调试时强制开关。 */
+(function detectDesktopSite() {
+  const q = new URLSearchParams(location.search).get('dm');
+  const sw = screen.width || 0, iw = innerWidth;
+  const forced = q === '1' ? true : q === '0' ? false : null;
+  const hit = forced !== null ? forced : (sw > 0 && sw <= 500 && iw >= 700);
+  $('dwarn').classList.toggle('hide', !hit);
+  if (hit) log('检测到桌面版网站模式（screen ' + sw + ' / 视口 ' + iw + '），请关闭后刷新');
+})();
+
 if (!navigator.bluetooth) {
   log('当前浏览器没有 Web Bluetooth，请用 Chrome 或 Edge 打开');
   log('如果是安卓：确认没勾选「桌面版网站」，并用 Chrome / Edge 打开');
