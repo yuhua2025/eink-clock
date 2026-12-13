@@ -7,9 +7,10 @@
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
 <style>
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
   body{margin:0;padding:16px;background:#0f1115;color:#e6e8ec;
        font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
-  .wrap{max-width:520px;margin:0 auto}
+  .wrap{width:100%;max-width:560px;margin:0 auto}
   h1{font-size:17px;font-weight:600;margin:0 0 4px}
   .sub{font-size:12px;color:#8b93a1;margin-bottom:16px}
   .card{background:#171a21;border:1px solid #242932;border-radius:14px;padding:14px;margin-bottom:12px}
@@ -44,6 +45,20 @@
   .hide{display:none}
   .chk{display:flex;align-items:center;gap:8px;font-size:13px;color:#8b93a1;margin-bottom:10px}
   .chk input{width:18px;height:18px;accent-color:#2563eb}
+
+  /* 平板 / 横屏 / 桌面：别把内容挤成窄窄一条 */
+  @media (min-width:680px){
+    body{padding:24px}
+    .wrap{max-width:760px}
+    .btns{grid-template-columns:repeat(4,1fr)}
+    .b-connect{grid-column:span 2}
+    .b-img{grid-column:span 2}
+    button{font-size:16px;padding:14px 12px}
+    #log{height:200px}
+  }
+  @media (min-width:1024px){
+    .wrap{max-width:880px}
+  }
 </style>
 </head>
 <body>
@@ -112,6 +127,21 @@ let imgBytes = null;          // 22 页位图数据
 let busy = false;
 
 const $ = id => document.getElementById(id);
+
+/* BLE 写入封装：任何写入都带超时，避免个别机型 writeValueWithResponse 不回调时
+ * 整个界面卡在“忙”状态，按钮全灰。失败再退回 writeValue。 */
+const withTimeout = (p, ms, tag) => Promise.race([
+  p, new Promise((_, rej) => setTimeout(() => rej(new Error(tag + ' 超时')), ms))
+]);
+
+async function writeChar(ch, buf, tag) {
+  if (!ch) throw new Error('特征未就绪');
+  if (ch.writeValueWithResponse) {
+    try { return await withTimeout(ch.writeValueWithResponse(buf), 8000, tag); }
+    catch (e) { if (!/超时/.test(e.message)) throw e; console.log(tag, 'withResponse 超时，退回 writeValue'); }
+  }
+  return await withTimeout(ch.writeValue(buf), 8000, tag);
+}
 const log = (msg, cls) => {
   const t = new Date().toTimeString().slice(0, 8);
   $('log').innerHTML += `<div>[${t}] <b>${msg}</b></div>`;
@@ -190,10 +220,9 @@ async function syncTime() {
   if (busy) return;
   busy = true; setBtns(true);
   try {
-    // 卡整秒，减少几十毫秒的系统性误差
-    await new Promise(r => {
-      const t = setInterval(() => { if (Date.now() % 1000 === 0) { clearInterval(t); r(); } }, 8);
-    });
+    // 等到下一个整秒边界再取时间（原来是轮询恰好命中 x000ms，几乎永远命中不了，
+    // 会把界面永久卡在“忙”状态）
+    await new Promise(r => setTimeout(r, 1000 - (Date.now() % 1000)));
     const now = new Date();
     const lunar = calcLunar(now);
     const buf = new Uint8Array(12);
@@ -201,7 +230,7 @@ async function syncTime() {
              now.getMonth(), now.getDate(), now.getHours(), now.getMinutes(),
              now.getSeconds(), now.getDay(),
              lunar.year - 2020, lunar.month - 1, lunar.day]);
-    await longValue.writeValueWithResponse(buf);
+    await writeChar(longValue, buf, '对时');
     timeBase = { year: now.getFullYear(), month: now.getMonth(), mday: now.getDate(),
                  hour: now.getHours(), minute: now.getMinutes(), second: now.getSeconds(),
                  at: Date.now() };
@@ -227,7 +256,7 @@ async function showQR() {
   if (busy) return;
   busy = true; setBtns(true);
   try {
-    await ctrlPoint.writeValueWithResponse(new Uint8Array([0x01]));
+    await writeChar(ctrlPoint, new Uint8Array([0x01]), '显示配对页');
     log('已呼出配对页，时钟暂停刷新（同步时间可恢复）');
   } catch (e) { log('呼出失败：' + e.message); }
   finally { busy = false; setBtns(connected); }
@@ -238,7 +267,7 @@ async function toggleFormat() {
   if (busy) return;
   busy = true; setBtns(true);
   try {
-    await longValue.writeValueWithResponse(new Uint8Array([0x90]));
+    await writeChar(longValue, new Uint8Array([0x90]), '切换时制');
     log('已切换 12/24 小时制');
   } catch (e) { log('切换失败：' + e.message); }
   finally { busy = false; setBtns(connected); }
@@ -253,7 +282,7 @@ async function calibrate() {
   busy = true; setBtns(true);
   try {
     const buf = new Uint8Array([0x92, sec & 0xff, (sec >> 8) & 0xff]);
-    await longValue.writeValueWithResponse(buf);
+    await writeChar(longValue, buf, '校准');
     log(`已下发校准 ${sec > 0 ? '+' : ''}${sec} 秒`);
   } catch (e) { log('校准失败：' + e.message); }
   finally { busy = false; setBtns(connected); }
@@ -357,7 +386,7 @@ async function uploadImage() {
       const chunk = imgBytes.subarray(off, Math.min(off + PAGE, FB));
       const buf = new Uint8Array(2 + chunk.length);
       buf[0] = 0xa4; buf[1] = p; buf.set(chunk, 2);
-      await longValue.writeValueWithResponse(buf);
+      await writeChar(longValue, buf, '图片第 ' + (p + 1) + ' 页');
       $('prog').style.width = Math.round((p + 1) / PAGES * 100) + '%';
     }
     log(`图片已推送（${PAGES} 页，${((Date.now() - t0) / 1000).toFixed(1)}s），屏幕刷新中`);
@@ -379,8 +408,11 @@ $('btn-qr').addEventListener('click', showQR);
 $('btn-img').addEventListener('click', uploadImage);
 $('v-sys').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
 
+log('视口 ' + innerWidth + '×' + innerHeight + '  DPR ' + (window.devicePixelRatio || 1)
+    + '  字号 ' + getComputedStyle(document.body).fontSize);
 if (!navigator.bluetooth) {
   log('当前浏览器没有 Web Bluetooth，请用 Chrome 或 Edge 打开');
+  log('如果是安卓：确认没勾选「桌面版网站」，并用 Chrome / Edge 打开');
 }
 </script>
 </body>
