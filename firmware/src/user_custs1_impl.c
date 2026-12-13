@@ -197,35 +197,35 @@ int cal_minute=-1;
 // 来自 pic.py 自动生成的 C 数组
 const unsigned char QR_31x31[31][4] = {
     {0x00, 0x00, 0x00, 0x00},
-    {0x7F, 0x25, 0x89, 0xFC},
-    {0x41, 0x4E, 0xB1, 0x04},
-    {0x5D, 0x7D, 0xA1, 0x74},
-    {0x5D, 0x39, 0x11, 0x74},
-    {0x5D, 0x41, 0xD1, 0x74},
-    {0x41, 0x69, 0xAD, 0x04},
+    {0x7F, 0x0C, 0xE5, 0xFC},
+    {0x41, 0x33, 0x55, 0x04},
+    {0x5D, 0x06, 0x85, 0x74},
+    {0x5D, 0x44, 0x71, 0x74},
+    {0x5D, 0x60, 0xC9, 0x74},
+    {0x41, 0x0C, 0xA5, 0x04},
     {0x7F, 0x55, 0x55, 0xFC},
-    {0x00, 0x65, 0xA4, 0x00},
-    {0x69, 0x92, 0xD5, 0xD8},
-    {0x38, 0xD8, 0x47, 0x24},
-    {0x69, 0xB0, 0x68, 0xF8},
-    {0x18, 0x42, 0x0C, 0x98},
-    {0x45, 0x85, 0x6D, 0xAC},
-    {0x2E, 0x5C, 0x0C, 0x00},
-    {0x4D, 0x44, 0x35, 0xFC},
-    {0x40, 0x16, 0xF7, 0xE8},
-    {0x2B, 0x7B, 0xAC, 0x08},
-    {0x32, 0x71, 0x21, 0xA4},
-    {0x45, 0x92, 0x25, 0xCC},
-    {0x1C, 0xDA, 0x7F, 0x0C},
-    {0x5B, 0x1D, 0xDF, 0xD0},
-    {0x00, 0x7E, 0x4C, 0x5C},
-    {0x7F, 0x6F, 0x25, 0x48},
-    {0x41, 0x2E, 0x5C, 0x74},
-    {0x5D, 0x09, 0xE7, 0xCC},
-    {0x5D, 0x7B, 0x2B, 0x78},
-    {0x5D, 0x0B, 0x2A, 0x74},
-    {0x41, 0x48, 0xB6, 0x08},
-    {0x7F, 0x66, 0xAD, 0x08},
+    {0x00, 0x19, 0xD0, 0x00},
+    {0x63, 0xA8, 0x74, 0x60},
+    {0x0A, 0xE6, 0x4C, 0x58},
+    {0x31, 0x13, 0xE5, 0xC0},
+    {0x54, 0x26, 0x16, 0x60},
+    {0x5B, 0xAE, 0xD9, 0x84},
+    {0x14, 0xE0, 0x79, 0xCC},
+    {0x33, 0x8C, 0x22, 0xF0},
+    {0x50, 0x68, 0x9A, 0x94},
+    {0x27, 0xC8, 0x68, 0x30},
+    {0x72, 0x27, 0x29, 0xDC},
+    {0x6D, 0x48, 0xB8, 0x64},
+    {0x4A, 0xF6, 0x18, 0xC0},
+    {0x5B, 0xE5, 0xAF, 0xDC},
+    {0x00, 0x61, 0x24, 0x60},
+    {0x7F, 0x4C, 0x1D, 0x70},
+    {0x41, 0x79, 0xCC, 0x48},
+    {0x5D, 0x23, 0x4F, 0xE0},
+    {0x5D, 0x07, 0x2E, 0x38},
+    {0x5D, 0x23, 0xB3, 0xF8},
+    {0x41, 0x57, 0x52, 0x74},
+    {0x7F, 0x65, 0x99, 0x10},
     {0x00, 0x00, 0x00, 0x00},
 };
 
@@ -911,12 +911,48 @@ void LB_draw()
  * - 节气和节日信息
  */
 /****************************************************************************************/
-/* 图片模式：网页把 212x104 单色位图按 128 字节/页 推过来，直接铺进显存
+/* 图片模式：网页按“逻辑画面”212x104 行优先推 128 字节/页，直接由固件搬进显存。
  * 包格式 [0xA4][页号][最多 128 字节]，位约定同 draw_pixel：bit=1 白、bit=0 黑
- * 显存总量 scr_h*line_bytes = 104*27 = 2808 字节 → 22 页（末页 120 字节）
+ *
+ * 【必须做坐标变换，不能 memcpy】
+ * fb_bw 是“面板原生”坐标：scr_w=104 宽、scr_h=212 高、line_bytes=13，而且逻辑坐标
+ * 要经 scr_mode(ROTATE_3) 映射：nx = y, ny = scr_h-1-x。网页发来的是逻辑行优先
+ * （27 字节/行 × 104 行 = 2808 字节），两者既不转置也不同长——早期直接 memcpy 进
+ * fb_bw，画面上就是满屏竖条纹乱码（实测照片见 图片通道_乱码原因与修复.png）。
+ * 所以这里逐位搬运，映射与 draw_pixel() 完全一致。
  */
 int pic_mode = 0;		/* 1 = 处于图片模式，时钟定时刷新不再覆盖画面 */
 int pic_pages = 0;		/* 已接收页数，供网页显示进度 */
+
+/* 逻辑像素（网页坐标：x 向右 0..211，y 向下 0..103）写进面板原生显存 */
+static void fb_put_pixel(int x, int y, int white)
+{
+	int nx, ny, bp;
+	u8 bm;
+	int rmode = scr_mode&0x03;
+
+	if(rmode==0){
+		nx = x; ny = y;
+	}else if(rmode==1){
+		nx = scr_w-1-y; ny = x;
+	}else if(rmode==2){
+		nx = scr_w-1-x; ny = scr_h-1-y;
+	}else{
+		nx = y; ny = scr_h-1-x;
+	}
+	if(scr_mode&MIRROR_H){
+		nx += scr_padding;
+	}
+
+	bp = ny*line_bytes+(nx>>3);
+	bm = 0x80>>(nx&7);
+
+	if(white){
+		fb_bw[bp] |=  bm;
+	}else{
+		fb_bw[bp] &= ~bm;
+	}
+}
 
 static void pic_show(void)
 {
@@ -931,9 +967,14 @@ static void pic_show(void)
 
 int pic_handle(u8 *buf, int len)
 {
-	int total = scr_h*line_bytes;
+	LAYOUT *lt = &layouts[current_layout];
+	int lw = lt->xres;			/* 逻辑宽 212 */
+	int lh = lt->yres;			/* 逻辑高 104 */
+	int lbytes = (lw+7)>>3;		/* 逻辑行字节 27 */
+	int total = lbytes*lh;		/* 逻辑总量 2808（不能再用 scr_h*line_bytes=2756） */
 	int off = buf[1]*128;
 	int n = len-2;
+	int i;
 
 	if(n > 128)
 		n = 128;
@@ -943,13 +984,26 @@ int pic_handle(u8 *buf, int len)
 		n = total-off;
 
 	if(buf[1]==0){
-		memset(fb_bw, 0xff, total);	/* 新图从白底开始 */
+		memset(fb_bw, 0xff, scr_h*line_bytes);	/* 新图从白底开始（物理长度 2756） */
 		pic_pages = 0;
 	}
 	/* 收到第一页就进入图片模式，避免上传途中被整分定时器重画擦掉 */
 	pic_mode = 1;
 
-	memcpy(&fb_bw[off], buf+2, n);
+	/* 一页 128 字节不落在 27 字节的整行边界上，所以按字节算逻辑坐标 */
+	for(i=0; i<n; i++){
+		int lo = off+i;
+		int y  = lo / lbytes;
+		int x  = (lo % lbytes)*8;
+		u8  v  = buf[2+i];
+		int k;
+
+		for(k=0; k<8; k++){
+			if(x+k >= lw)
+				break;
+			fb_put_pixel(x+k, y, (v & (0x80>>k)) != 0);
+		}
+	}
 	pic_pages = buf[1]+1;
 
 	if(off+n >= total){
@@ -990,8 +1044,16 @@ void clock_draw(int flags)
 
 	/* --- 顶行：日期 + 星期 + 温度 + 电池，作为一组居中 --- */
 	select_font(lt->font_char);
-	sprintf(tbuf, "%04d-%02d-%02d 星期%s %d℃",
-			year, month+1, date+1, wday_str[wday], tempreture);
+	if(h24_format){
+		sprintf(tbuf, "%04d-%02d-%02d 星期%s %d℃",
+				year, month+1, date+1, wday_str[wday], tempreture);
+	}else{
+		/* 12 小时制：省掉年份（12-13），保住温度，末尾加 AM/PM。
+		 * 大时间那行 5 个字占 200/212 完全没有空隙，后缀只能借顶行；
+		 * 整组宽度实测 155、左右留白 18，见 界面效果图_v7_12小时制方案.png */
+		sprintf(tbuf, "%02d-%02d 星期%s %d℃ %s",
+				month+1, date+1, wday_str[wday], tempreture, hour<12? "AM" : "PM");
+	}
 	{
 		int tw = text_width(tbuf);
 		int total = tw + 6 + 14;		/* 文字 + 间隙 + 电池图标(12+2) */
@@ -1003,11 +1065,18 @@ void clock_draw(int flags)
 		draw_batt(x0 + tw + 6, lt->y[0] + 3);
 	}
 
-	/* --- 中间：超大时间（固定 24 小时制）--- */
+	/* --- 中间：超大时间 --- */
 	/* 71px/字距-1：整串 advance 和 207，墨迹 200。按 advance 居中（非墨迹居中），
 	 * 数字位置不随分钟跳动；实测全部 1440 个时间左右留白最小 4/3px。*/
 	select_font(lt->font_dseg);
-	sprintf(tbuf, "%02d:%02d", hour, minute);
+	if(h24_format){
+		sprintf(tbuf, "%02d:%02d", hour, minute);
+	}else{
+		int hh = hour % 12;
+		if(hh == 0)
+			hh = 12;			/* 0 点与 12 点都显示 12 */
+		sprintf(tbuf, "%d:%02d", hh, minute);	/* 12 小时制不补前导零 */
+	}
 	draw_text_center(0, lt->xres, lt->y[3], tbuf, BLACK);
 
 	/* --- 底行：乙巳蛇年四月初四  4天后立夏 --- */
@@ -1100,6 +1169,8 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 	}else if(param->value[0]==0x90){
 		//修改24-12小时制
 		h24_format = !h24_format;
+		/* 图片模式下周期刷新被暂停，不退出这个模式的话切了也看不见任何变化 */
+		pic_mode = 0;
 		clock_draw(DRAW_BT|UPDATE_FAST);
 	}else if(param->value[0]==0x92){
 		int diff_sec;
@@ -1112,8 +1183,6 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 	}else if(param->value[0]==0xa4){
 		// 图片分页数据（必须在 OTA 的 0xa0+ 判断之前）
 		pic_handle((u8*)param->value, param->length);
-	}else if(param->value[0]>=0xa0){
-		ota_handle((u8*)param->value);
 	}else if(param->value[0]>=0xa0){
 		// 处理OTA升级命令
 		ota_handle((u8*)param->value);
