@@ -1,5 +1,8 @@
 # 固件：编译与烧录
 
+> 只想刷、不想编译？直接看 [`../docs/刷固件.md`](../docs/刷固件.md)，下 Release 里的成品 bin 即可，不需要 SDK。
+> 接线：`VTref→TP1(VCC)`、`GND→TP2`、`SWDIO→TP6(DIO)`、`SWCLK→TP5(CLK)`，详见 [`../docs/接线图.png`](../docs/接线图.png)。
+
 DA14585 + 2.13" 墨水屏（HINK-E0213A41-FPC，212×104）电子钟固件，GCC 构建、J-Link 烧录。
 
 ## 1. 依赖
