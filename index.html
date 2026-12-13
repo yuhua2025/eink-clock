@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>墨水屏时钟控制台</title>
+<script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;padding:16px;background:#0f1115;color:#e6e8ec;
+       font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  .wrap{max-width:520px;margin:0 auto}
+  h1{font-size:17px;font-weight:600;margin:0 0 4px}
+  .sub{font-size:12px;color:#8b93a1;margin-bottom:16px}
+  .card{background:#171a21;border:1px solid #242932;border-radius:14px;padding:14px;margin-bottom:12px}
+  .btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  button{border:0;border-radius:11px;padding:13px 10px;font-size:15px;font-weight:600;
+         color:#fff;background:#2b3240;cursor:pointer;transition:.15s;font-family:inherit}
+  button:active{transform:scale(.97)}
+  button:disabled{opacity:.38;cursor:not-allowed}
+  .b-connect{background:#2563eb;grid-column:1/-1}
+  .b-time{background:#b45309}
+  .b-format{background:#0f766e}
+  .b-cal{background:#7c3aed}
+  .b-img{background:#be123c;grid-column:1/-1}
+  .row{display:flex;justify-content:space-between;font-size:14px;padding:5px 0}
+  .row span:first-child{color:#8b93a1}
+  .row span:last-child{font-variant-numeric:tabular-nums;font-weight:600}
+  .field{display:flex;gap:8px;align-items:center;margin-top:10px}
+  .field label{font-size:13px;color:#8b93a1;white-space:nowrap}
+  input[type=number]{flex:1;min-width:0;background:#0f1115;border:1px solid #2b3240;
+        color:#e6e8ec;border-radius:9px;padding:10px;font-size:15px;font-family:inherit}
+  input[type=file]{display:none}
+  .picker{display:block;width:100%;text-align:center;border:1px dashed #3a424f;border-radius:11px;
+          padding:22px 10px;color:#8b93a1;font-size:14px;margin-bottom:10px}
+  canvas{width:100%;height:auto;display:block;border-radius:8px;background:#fff;margin-bottom:10px;
+         image-rendering:pixelated}
+  .bar{height:6px;background:#0f1115;border-radius:4px;overflow:hidden;margin-top:10px}
+  .bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#2563eb,#be123c);transition:.2s}
+  #log{background:#0b0d11;border-radius:10px;padding:10px;height:150px;overflow-y:auto;
+       font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#9aa3b2;white-space:pre-wrap}
+  #log b{color:#e6e8ec;font-weight:600}
+  .hint{font-size:12px;color:#6f7889;margin-top:8px;line-height:1.6}
+  .hide{display:none}
+  .chk{display:flex;align-items:center;gap:8px;font-size:13px;color:#8b93a1;margin-bottom:10px}
+  .chk input{width:18px;height:18px;accent-color:#2563eb}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>墨水屏时钟控制台</h1>
+  <div class="sub">需要 Chrome / Edge（Web Bluetooth 仅这些浏览器支持）</div>
+
+  <div class="card">
+    <div class="btns">
+      <button id="btn-connect" class="b-connect">连接设备</button>
+      <button id="btn-time" class="b-time" disabled>同步时间</button>
+      <button id="btn-format" class="b-format" disabled>切换时制</button>
+      <button id="btn-cal" class="b-cal" disabled>时间校准</button>
+      <button id="btn-img" class="b-img" disabled>显示图片</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row"><span>设备</span><span id="v-dev">未连接</span></div>
+    <div class="row"><span>电量</span><span id="v-volt">--</span></div>
+    <div class="row"><span>设备时间</span><span id="v-time">--:--:--</span></div>
+    <div class="row"><span>本机时间</span><span id="v-sys">--:--:--</span></div>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label for="cal-sec">校准秒数</label>
+      <input id="cal-sec" type="number" value="0" step="1" inputmode="numeric">
+    </div>
+    <div class="hint">正数=走快，负数=走慢。单位秒，会被固件累计应用到每天走时上，
+      例如一年快 60 秒就填 -60。</div>
+  </div>
+
+  <div class="card">
+    <label class="picker" id="picker">选择图片（任意格式，自动转 212×104 单色）</label>
+    <input id="file" type="file" accept="image/*">
+    <canvas id="prev" width="212" height="104" class="hide"></canvas>
+    <label class="chk"><input type="checkbox" id="dither" checked>抖动 (Floyd–Steinberg)，照片更耐看</label>
+    <label class="chk"><input type="checkbox" id="cover" checked>裁剪填满（不勾选则整图留白）</label>
+    <div class="bar"><i id="prog"></i></div>
+    <div class="hint">显示图片后时钟会停下不再刷新画面，点「同步时间」即可恢复时钟。</div>
+  </div>
+
+  <div class="card" style="padding:10px"><div id="log"></div></div>
+</div>
+
+<script>
+/* ================= 协议常量（对照固件 user_custs1_impl.c） =================
+ * 服务 0xFF00
+ *   0xFF01 long value 160B 读写：首字节为 opcode
+ *     0x91 + 年(u16 LE) 月(0基) 日(1基) 时 分 秒 星期 农历年-2020 农历月-1 农历日
+ *     0x90 切换 12/24 小时制
+ *     0x92 + int16 LE 秒数：走时误差补偿
+ *     0xA4 + 页号 + 最多128字节：图片分页，页号连续推满 2808 字节即刷新
+ *   0xFF02 2B 读：电池电压 mV
+ *   0xFF03 1B 写：控制点（固件只打日志）
+ * 显存：104 行 × 27 字节 = 2808，每行 212 像素 + 4 位填充；bit=1 白、bit=0 黑
+ */
+const SVC = 0xff00, CH_LONG = 0xff01, CH_ADC = 0xff02, CH_CTRL = 0xff03;
+const W = 212, H = 104, LINE = 27, FB = H * LINE, PAGE = 128, PAGES = Math.ceil(FB / PAGE);
+
+let device = null, longValue = null, connected = false;
+let timeBase = null, timeTimer = null;
+let imgBytes = null;          // 22 页位图数据
+let busy = false;
+
+const $ = id => document.getElementById(id);
+const log = (msg, cls) => {
+  const t = new Date().toTimeString().slice(0, 8);
+  $('log').innerHTML += `<div>[${t}] <b>${msg}</b></div>`;
+  $('log').scrollTop = $('log').scrollHeight;
+  console.log(msg);
+};
+const pad = n => String(n).padStart(2, '0');
+const setBtns = on => ['btn-time', 'btn-format', 'btn-cal', 'btn-img']
+  .forEach(id => $(id).disabled = !on || busy);
+
+/* ---------------- 连接 ---------------- */
+async function connect() {
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'DLG-CLOCK' }],
+      optionalServices: [SVC]
+    });
+    log('已选设备 ' + device.name);
+    device.addEventListener('gattserverdisconnected', onDisconnect);
+
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SVC);
+    longValue = await service.getCharacteristic(CH_LONG);
+    const adc = await service.getCharacteristic(CH_ADC);
+
+    const v = await adc.readValue();
+    $('v-volt').textContent = (v.getUint16(0, true) / 1000).toFixed(2) + ' V';
+
+    const t = await longValue.readValue();
+    timeBase = {
+      year: t.getUint16(0, true), month: t.getUint8(2), mday: t.getUint8(3),
+      hour: t.getUint8(4), minute: t.getUint8(5), second: t.getUint8(6),
+      at: Date.now()
+    };
+    log('对时后累计 ' + t.getInt32(7, true) + ' 分钟，误差补偿 ' + t.getInt16(11, true) + ' 秒');
+
+    connected = true;
+    $('v-dev').textContent = device.name;
+    $('btn-connect').textContent = '断开连接';
+    $('btn-connect').classList.remove('b-connect');
+    setBtns(true);
+
+    tickDeviceTime();
+    timeTimer = setInterval(tickDeviceTime, 1000);
+    log('连接成功');
+  } catch (e) {
+    log('连接失败：' + e.message);
+    onDisconnect();
+  }
+}
+
+function onDisconnect() {
+  connected = false;
+  clearInterval(timeTimer);
+  $('v-dev').textContent = '未连接';
+  $('v-time').textContent = '--:--:--';
+  $('btn-connect').textContent = '连接设备';
+  $('btn-connect').classList.add('b-connect');
+  setBtns(false);
+}
+
+function tickDeviceTime() {
+  if (!timeBase) return;
+  const el = (Date.now() - timeBase.at) / 1000;
+  const d = new Date(timeBase.year, timeBase.month, timeBase.mday, timeBase.hour,
+                     timeBase.minute, timeBase.second + el);
+  $('v-time').textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const now = new Date();
+  $('v-sys').textContent = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} `
+    + `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+}
+
+/* ---------------- 同步时间 0x91 ---------------- */
+async function syncTime() {
+  if (busy) return;
+  busy = true; setBtns(true);
+  try {
+    // 卡整秒，减少几十毫秒的系统性误差
+    await new Promise(r => {
+      const t = setInterval(() => { if (Date.now() % 1000 === 0) { clearInterval(t); r(); } }, 8);
+    });
+    const now = new Date();
+    const lunar = calcLunar(now);
+    const buf = new Uint8Array(12);
+    buf.set([0x91, now.getFullYear() & 0xff, now.getFullYear() >> 8,
+             now.getMonth(), now.getDate(), now.getHours(), now.getMinutes(),
+             now.getSeconds(), now.getDay(),
+             lunar.year - 2020, lunar.month - 1, lunar.day]);
+    await longValue.writeValueWithResponse(buf);
+    timeBase = { year: now.getFullYear(), month: now.getMonth(), mday: now.getDate(),
+                 hour: now.getHours(), minute: now.getMinutes(), second: now.getSeconds(),
+                 at: Date.now() };
+    log(`同步时间 ${now.toLocaleString('zh-CN')}（农历 ${lunar.month}月${lunar.day} 日），时钟已恢复显示`);
+  } catch (e) {
+    log('同步失败：' + e.message);
+  } finally { busy = false; setBtns(connected); }
+}
+
+/* 农历：直接用浏览器内置中国历，闰月返回 128+n，与固件约定一致 */
+function calcLunar(now) {
+  let s = now.toLocaleDateString('zh-CN-u-ca-chinese', { month: 'numeric', day: 'numeric' });
+  let m = s.startsWith('闰') ? 128 : 0;
+  if (m) s = s.slice(1);
+  const [mn, day] = s.split('-').map(Number);
+  m += mn;
+  const y = parseInt(now.toLocaleDateString('zh-CN-u-ca-chinese', { year: 'numeric' }));
+  return { year: y, month: m, day };
+}
+
+/* ---------------- 切换时制 0x90 ---------------- */
+async function toggleFormat() {
+  if (busy) return;
+  busy = true; setBtns(true);
+  try {
+    await longValue.writeValueWithResponse(new Uint8Array([0x90]));
+    log('已切换 12/24 小时制');
+  } catch (e) { log('切换失败：' + e.message); }
+  finally { busy = false; setBtns(connected); }
+}
+
+/* ---------------- 时间校准 0x92 ---------------- */
+async function calibrate() {
+  if (busy) return;
+  let sec = parseInt($('cal-sec').value);
+  if (isNaN(sec) || sec === 0) { log('校准值不能为 0'); return; }
+  sec = Math.max(-32768, Math.min(32767, sec));
+  busy = true; setBtns(true);
+  try {
+    const buf = new Uint8Array([0x92, sec & 0xff, (sec >> 8) & 0xff]);
+    await longValue.writeValueWithResponse(buf);
+    log(`已下发校准 ${sec > 0 ? '+' : ''}${sec} 秒`);
+  } catch (e) { log('校准失败：' + e.message); }
+  finally { busy = false; setBtns(connected); }
+}
+
+/* ---------------- 图片：转 1bit → 分页推送 0xA4 ---------------- */
+$('picker').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const img = new Image();
+  img.onload = () => {
+    $('prev').classList.remove('hide');
+    imgBytes = null;
+    renderPreview(img);
+    $('picker').textContent = f.name;
+    log('已载入 ' + f.name + '（' + img.width + '×' + img.height + '）');
+  };
+  img.onerror = () => log('图片读取失败');
+  img.src = URL.createObjectURL(f);
+});
+['dither', 'cover'].forEach(id => $(id).addEventListener('change', () => {
+  const f = $('file').files[0];
+  if (f) {
+    const img = new Image();
+    img.onload = () => renderPreview(img);
+    img.src = URL.createObjectURL(f);
+  }
+}));
+
+function renderPreview(img) {
+  const cv = $('prev'), ctx = cv.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+
+  const cover = $('cover').checked;
+  const s = cover ? Math.max(W / img.width, H / img.height)
+                  : Math.min(W / img.width, H / img.height);
+  const dw = img.width * s, dh = img.height * s;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
+
+  const data = ctx.getImageData(0, 0, W, H).data;
+  const gray = new Float32Array(W * H);
+  for (let i = 0, p = 0; i < gray.length; i++, p += 4)
+    gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+
+  const bw = new Uint8Array(W * H);       // 1 = 白，0 = 黑
+  if ($('dither').checked) {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        const old = gray[i];
+        const nw = old < 128 ? 0 : 255;
+        bw[i] = nw ? 1 : 0;
+        const err = old - nw;
+        if (x + 1 < W) gray[i + 1] += err * 7 / 16;
+        if (y + 1 < H) {
+          if (x > 0) gray[i + W - 1] += err * 3 / 16;
+          gray[i + W] += err * 5 / 16;
+          if (x + 1 < W) gray[i + W + 1] += err * 1 / 16;
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < gray.length; i++) bw[i] = gray[i] < 128 ? 0 : 1;
+  }
+
+  // 打包成显存格式：每行 27 字节，MSB 为最左像素，bit=1 白
+  imgBytes = new Uint8Array(FB).fill(0xff);
+  for (let y = 0; y < H; y++) {
+    for (let b = 0; b < LINE; b++) {
+      let v = 0;
+      for (let k = 0; k < 8; k++) {
+        const x = b * 8 + k;
+        if (x < W && bw[y * W + x]) v |= 0x80 >> k;
+      }
+      imgBytes[y * LINE + b] = v;
+    }
+  }
+
+  // 回显到预览画布
+  const im = ctx.createImageData(W, H);
+  for (let i = 0; i < W * H; i++) {
+    const on = bw[i] ? 255 : 0;
+    im.data[i * 4] = im.data[i * 4 + 1] = im.data[i * 4 + 2] = on;
+    im.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(im, 0, 0);
+  log(`已转换为 ${FB} 字节单色位图，分 ${PAGES} 页`);
+}
+
+async function uploadImage() {
+  if (!imgBytes) { log('先选一张图片'); return; }
+  if (busy) return;
+  busy = true; setBtns(true);
+  $('prog').style.width = '0%';
+  try {
+    const t0 = Date.now();
+    for (let p = 0; p < PAGES; p++) {
+      const off = p * PAGE;
+      const chunk = imgBytes.subarray(off, Math.min(off + PAGE, FB));
+      const buf = new Uint8Array(2 + chunk.length);
+      buf[0] = 0xa4; buf[1] = p; buf.set(chunk, 2);
+      await longValue.writeValueWithResponse(buf);
+      $('prog').style.width = Math.round((p + 1) / PAGES * 100) + '%';
+    }
+    log(`图片已推送（${PAGES} 页，${((Date.now() - t0) / 1000).toFixed(1)}s），屏幕刷新中`);
+    log('时钟已暂停刷新，点「同步时间」恢复');
+  } catch (e) {
+    log('推送失败：' + e.message);
+  } finally { busy = false; setBtns(connected); }
+}
+
+/* ---------------- 事件绑定 ---------------- */
+$('btn-connect').addEventListener('click', () => {
+  if (connected) { device.gatt.disconnect(); onDisconnect(); }
+  else connect();
+});
+$('btn-time').addEventListener('click', syncTime);
+$('btn-format').addEventListener('click', toggleFormat);
+$('btn-cal').addEventListener('click', calibrate);
+$('btn-img').addEventListener('click', uploadImage);
+$('v-sys').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+
+if (!navigator.bluetooth) {
+  log('当前浏览器没有 Web Bluetooth，请用 Chrome 或 Edge 打开');
+}
+</script>
+</body>
+</html>
