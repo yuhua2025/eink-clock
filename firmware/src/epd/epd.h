@@ -91,6 +91,10 @@ void select_layout(int xres, int yres);
 #define EPD_BW    0x00
 #define EPD_BWR   0x20
 
+// 是否保留红/第二缓冲 fb_rr。本工程两块面板（104x212、122x250）都是黑白屏，
+// 置 1 会多占 4KB RAM（本项目 RAM 紧张，2026-12-13 为放高分屏字库关闭）
+#define EPD_SUPPORT_BWR  0
+
 #define MIRROR_H  0x40
 #define MIRROR_V  0x80
 #define ROTATE_0  0x00 // 0

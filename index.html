@@ -105,7 +105,7 @@
   </div>
 
   <div class="card">
-    <label class="picker" id="picker">选择图片（任意格式，自动转 212×104 单色）</label>
+    <label class="picker" id="picker">选择图片（任意格式，自动转 <span id="px">212×104</span> 单色）</label>
     <input id="file" type="file" accept="image/*">
     <canvas id="prev" width="212" height="104" class="hide"></canvas>
     <label class="chk"><input type="checkbox" id="dither" checked>抖动 (Floyd–Steinberg)，照片更耐看</label>
@@ -116,7 +116,8 @@
       <span id="v-bright" class="mono" style="min-width:2.6em;text-align:right">0</span>
     </div>
     <div class="hint">往右更亮（画面更白），往左更暗（更黑）。照片发白没层次就往左拉，
-      糊成一片黑就往右拉。预览画布就是墨水屏实际要显示的 212×104 原始像素，设备端 1:1 点亮。</div>
+      糊成一片黑就往右拉。预览画布就是墨水屏实际要显示的 <span id="px2">212×104</span> 原始像素，设备端 1:1 点亮。
+      连上设备后会自动识别是普通屏还是高分屏，尺寸自动切换。</div>
     <div class="bar"><i id="prog"></i></div>
     <div class="hint">显示图片后时钟会停下不再刷新画面，点「同步时间」即可恢复时钟。</div>
   </div>
@@ -131,13 +132,19 @@
  *     0x91 + 年(u16 LE) 月(0基) 日(1基) 时 分 秒 星期 农历年-2020 农历月-1 农历日
  *     0x90 切换 12/24 小时制
  *     0x92 + int16 LE 秒数：走时误差补偿
- *     0xA4 + 页号 + 最多128字节：图片分页，页号连续推满 2808 字节即刷新
+ *     0xA4 + 页号 + 最多128字节：图片分页，页号连续推满整幅即刷新
+ *   读回：13 字节对时 + 4 字节面板尺寸（u16 LE W,H），v16 起才有，老固件只回 13 字节
  *   0xFF02 2B 读：电池电压 mV
  *   0xFF03 1B 写：控制点（固件只打日志）
- * 显存：104 行 × 27 字节 = 2808，每行 212 像素 + 4 位填充；bit=1 白、bit=0 黑
+ * 显存（逻辑）：W 像素 x H 行，每行 ceil(W/8) 字节
+ *   普通屏 212x104 → 27B/行 2808 字节 22 页；高分屏 250x122 → 32B/行 3904 字节 31 页
+ *   bit=1 白、bit=0 黑，MSB 为最左像素
  */
 const SVC = 0xff00, CH_LONG = 0xff01, CH_ADC = 0xff02, CH_CTRL = 0xff03;
-const W = 212, H = 104, LINE = 27, FB = H * LINE, PAGE = 128, PAGES = Math.ceil(FB / PAGE);
+const PAGE = 128;
+
+/* 面板尺寸：连上设备后由固件报（v16+），老固件按 212x104 兜底 */
+let W = 212, H = 104, LINE = 27, FB = H * LINE, PAGES = Math.ceil(FB / PAGE);
 
 let device = null, longValue = null, ctrlPoint = null, connected = false;
 let timeBase = null, timeTimer = null;
@@ -145,6 +152,28 @@ let imgBytes = null;          // 22 页位图数据
 let busy = false;
 
 const $ = id => document.getElementById(id);
+
+/* 按设备回报的面板尺寸切换图片通道参数（普通屏 212x104 / 高分屏 250x122） */
+function setPanel(w, h) {
+  if (!w || !h) return;
+  if (w === W && h === H) return;
+  W = w; H = h;
+  LINE = Math.ceil(W / 8);
+  FB = H * LINE;
+  PAGES = Math.ceil(FB / PAGE);
+  const cv = $('prev');
+  cv.width = W; cv.height = H;
+  $('px').textContent = W + '×' + H;
+  $('px2').textContent = W + '×' + H;
+  imgBytes = null;
+  const f = $('file').files[0];
+  if (f) {
+    const img = new Image();
+    img.onload = () => renderPreview(img);
+    img.src = URL.createObjectURL(f);
+  }
+  log('面板 ' + W + '×' + H + ' → 图片通道 ' + LINE + ' 字节/行，共 ' + FB + ' 字节 / ' + PAGES + ' 页');
+}
 
 /* BLE 写入封装：任何写入都带超时，避免个别机型 writeValueWithResponse 不回调时
  * 整个界面卡在“忙”状态，按钮全灰。
@@ -214,6 +243,13 @@ async function connect() {
       at: Date.now()
     };
     log('对时后累计 ' + t.getInt32(7, true) + ' 分钟，误差补偿 ' + t.getInt16(11, true) + ' 秒');
+
+    /* v16 起固件在 13 字节对时数据后面追加面板逻辑尺寸（u16 LE W,H） */
+    if (t.byteLength >= 17) {
+      setPanel(t.getUint16(13, true), t.getUint16(15, true));
+    } else {
+      log('固件未回报面板尺寸（v16 以下），图片通道按 212×104 处理');
+    }
 
     connected = true;
     $('v-dev').textContent = device.name;

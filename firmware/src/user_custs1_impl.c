@@ -451,11 +451,16 @@ void clock_set(uint8_t *buf)
 
 void clock_push(void)
 {
-	struct custs1_val_set_req *req = KE_MSG_ALLOC_DYN(CUSTS1_VAL_SET_REQ, prf_get_task_from_id(TASK_ID_CUSTS1), TASK_APP, custs1_val_set_req, 11);
+	/* 13 字节对时数据 + 4 字节面板逻辑尺寸（u16 LE x2）
+	 * 网页据此决定图片通道的行字节数与页数：212x104 → 27B/行 22 页，250x122 → 32B/行 31 页
+	 * 老固件只回 13 字节，网页按 212x104 兜底
+	 * 版式表定义在本文件后半，这里直接用 scr_h/scr_w（ROTATE_3 下逻辑宽=scr_h、逻辑高=scr_w） */
+	int lw = scr_h, lh = scr_w;
+	struct custs1_val_set_req *req = KE_MSG_ALLOC_DYN(CUSTS1_VAL_SET_REQ, prf_get_task_from_id(TASK_ID_CUSTS1), TASK_APP, custs1_val_set_req, 17);
 
 	req->conidx = app_env->conidx;
 	req->handle = SVC1_IDX_LONG_VALUE_VAL;
-	req->length = 13;
+	req->length = 17;
 	req->value[0] = year&0xff;
 	req->value[1] = year>>8;
 	req->value[2] = month;
@@ -469,6 +474,10 @@ void clock_push(void)
 	req->value[10]= (cal_minute>>24)&0xff;
 	req->value[11] = (clock_fixup_value&0xff);
 	req->value[12] = (clock_fixup_value>>8 )&0xff;
+	req->value[13] = (lw & 0xff);
+	req->value[14] = ((lw>>8) & 0xff);
+	req->value[15] = (lh & 0xff);
+	req->value[16] = ((lh>>8) & 0xff);
 	KE_MSG_SEND(req);
 }
 
@@ -771,6 +780,8 @@ typedef struct {
 	int xres, yres;
 	int font_char;
 	int font_dseg;
+	int font_dseg12;	/* 12 制大字（比 24 制小一档，右侧留角标位） */
+	int font_label;		/* 上午/下午/晚上角标 */
 	u16 x[8];
 	int y[8];		/* 有符号：大字放大后笔位可能为负 */
 }LAYOUT;
@@ -778,20 +789,28 @@ typedef struct {
 // 坐标0: 公历日期
 // 坐标1: 蓝牙图标
 // 坐标2: 电池图标
-// 坐标3: 时间
+// 坐标3: 时间（24 制大字笔位）
 // 坐标4: 农历日期
-// 坐标5: 节气
-// 坐标6: 节日
-// 坐标7: 上下午
+// 坐标5: 时间（12 制大字笔位，字号小一档，墨迹中心与 24 制对齐）
+// 坐标6: 节日（预留）
+// 坐标7: 上午/下午/晚上角标笔位
 
-LAYOUT layouts[1] = {
+LAYOUT layouts[2] = {
 	// 212x104 三行版式（比例照参考样张量测）
 	// 各行均按整行居中绘制；y[] 存的是笔位（比墨迹顶部再减去字形 by 偏移）
 	// y[0] 顶行笔位   y[3] 大时间笔位(Arial Black 71px, by=27)   y[4] 底行笔位
 	// 实测墨迹：顶行 2..15、大时间 25..77、底行 88..101（屏高 104）
-	{212, 104, 0, 1,
+	{212, 104, 0, 1, 2, 3,
 		{  0,   0,   0,   0,   0,   0,   0,   0},
-		{  1,   0,   0,  -2,  87,  87,   0,   0},
+		{  1,   0,   0,  -2,  87,   5,   0,  44},
+	},
+	// 250x122 高分屏三行版式（122x250 物理，ROTATE_3 后逻辑 250 宽 x 122 高）
+	// 字号按 250/212 等比放大：小字 16px、大字 84px（by=32）、12 制 71px（by=27）
+	// 实测墨迹：顶行 5..20、大时间 28..90、底行 99..114，上下留白 5/7，行距 8/8
+	// 12 制："12:35" adv 207 + 间隙 6 + 角标 32 = 245 <= 250，所以沿用 71px 字库
+	{250, 122, 4, 5, 1, 7,
+		{  0,   0,   0,   0,   0,   0,   0,   0},
+		{  4,   0,   0,  -4,  99,   6,   0,  48},
 	},
 };
 
@@ -801,12 +820,14 @@ void select_layout(int xres, int yres)
 {
 	int i;
 
-	for(i=0; i<1; i++){
+	for(i=0; i<2; i++){
 		if(layouts[i].xres==xres && layouts[i].yres==yres){
 			current_layout = i;
 			return;
 		}
 	}
+
+	/* 没有匹配的版式时保持上一次（默认 0），不要乱跳 */
 }
 
 
@@ -854,18 +875,39 @@ void QR_draw()
 	epd_update_mode(UPDATE_FULL);
 
 	memset(fb_bw, 0xff, scr_h*line_bytes);
-	memset(fb_rr, 0x00, scr_h*line_bytes);	
+	if(scr_mode&EPD_BWR) memset(fb_rr, 0x00, scr_h*line_bytes);	
 
-	draw_qr_code(5, 5, 3, QR_31x31);
+	/* 二维码 + 文字整组居中：二维码 31 模块 x 3px = 93，两种面板通用
+	 * 212x104 落在 (15,5)，250x122 落在 (?,14)，都不再靠左贴边 */
+	{
+		LAYOUT *lt = &layouts[current_layout];
+		int lw = lt->xres, lh = lt->yres;
+		int qw = 93;
+		int qy = (lh - qw)/2;
+		int tw, t;
+		int tx;
 
-	/* 文字区 x=102..212（宽 110），各串宽度均已核对不溢出 */
-	draw_text(102,  4, "Bluetooth", BLACK);
-	draw_text(102, 19, "DLG-CLOCK", BLACK);
-	draw_text(102, 34, bt_id, BLACK);
+		if(qy < 0)
+			qy = 0;
 
-	draw_text(102, 58, "Scan QR code", BLACK);
-	draw_text(102, 73, "in browser", BLACK);
-	// 墨水屏更新显示
+		select_font(lt->font_char);
+		tw = text_width("Scan QR code");
+		t = text_width("DLG-CLOCK");
+		if(t > tw) tw = t;
+		t = text_width(bt_id);
+		if(t > tw) tw = t;
+
+		tx = (lw - (qw + 8 + tw))/2 + qw + 8;
+		if(tx < qw + 2)
+			tx = qw + 2;
+
+		draw_qr_code(tx - qw - 8, qy, 3, QR_31x31);
+		draw_text(tx,  qy-1, "Bluetooth", BLACK);
+		draw_text(tx, qy+14, "DLG-CLOCK", BLACK);
+		draw_text(tx, qy+29, bt_id, BLACK);
+		draw_text(tx, qy+53, "Scan QR code", BLACK);
+		draw_text(tx, qy+68, "in browser", BLACK);
+	}	// 墨水屏更新显示
 	epd_init();
 	epd_screen_update();
 	epd_update();
@@ -882,7 +924,7 @@ void LB_draw()
 	epd_update_mode(UPDATE_FULL);
 
 	memset(fb_bw, 0xff, scr_h*line_bytes);
-	memset(fb_rr, 0x00, scr_h*line_bytes);	
+	if(scr_mode&EPD_BWR) memset(fb_rr, 0x00, scr_h*line_bytes);	
 
 	draw_qr_code(60, 10, 4, LB_31x31);
 
@@ -957,7 +999,7 @@ static void fb_put_pixel(int x, int y, int white)
 static void pic_show(void)
 {
 	epd_update_mode(UPDATE_FULL);
-	memset(fb_rr, 0x00, scr_h*line_bytes);
+	if(scr_mode&EPD_BWR) memset(fb_rr, 0x00, scr_h*line_bytes);
 	epd_init();
 	epd_screen_update();
 	epd_update();
@@ -1033,7 +1075,7 @@ void clock_draw(int flags)
 	epd_update_mode(flags&3);
 
 	memset(fb_bw, 0xff, scr_h*line_bytes);
-	memset(fb_rr, 0x00, scr_h*line_bytes);
+	if(scr_mode&EPD_BWR) memset(fb_rr, 0x00, scr_h*line_bytes);
 
 	/* ===== 三行版式（照参考样张量测）=====
 	 * 顶行 墨迹 y13..25 : YYYY-MM-DD 星期X 27℃ + 电池
@@ -1073,23 +1115,23 @@ void clock_draw(int flags)
 		if(hh == 0)
 			hh = 12;			/* 0 点与 12 点都显示 12 */
 
-		select_font(2);
+		select_font(lt->font_dseg12);
 		sprintf(tbuf, "%d:%02d", hh, minute);
 		twb = text_width(tbuf);
 
-		select_font(3);
+		select_font(lt->font_label);
 		lw = text_width((char*)ap);
 
-		/* "12:35" = 180 + 角标 28 = 208，间隙只能在 6 → 2 之间让，否则会顶出右边界 */
+		/* 字宽随版式变：212 屏 62px+14px 需 208，250 屏 72px+16px 需 249，间隙只能让 */
 		gap = (twb + 6 + lw <= lt->xres) ? 6 : 2;
 		x = (lt->xres - (twb + gap + lw))/2;
 		if(x < 0)
 			x = 0;
 
-		select_font(2);
-		draw_text(x, 5, tbuf, BLACK);			/* 墨迹 29..74，与 24 制光学中心一致 */
-		select_font(3);
-		draw_text(x + twb + gap, 44, (char*)ap, BLACK);
+		select_font(lt->font_dseg12);
+		draw_text(x, lt->y[5], tbuf, BLACK);
+		select_font(lt->font_label);
+		draw_text(x + twb + gap, lt->y[7], (char*)ap, BLACK);
 	}
 
 	/* --- 底行：乙巳蛇年四月初四  4天后立夏 --- */

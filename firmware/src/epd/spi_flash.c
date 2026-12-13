@@ -335,13 +335,25 @@ uint32_t crc32(uint32_t crc, const void *buf, size_t size)
 extern int Region$$Table$$Base;
 void sf_dumpp(int addr, int size);
 
-/* 自烧录状态探针（RAM），供 J-Link 读取：见 selflash() 内的赋值 */
-volatile u32 g_flash_dbg[10] __attribute__((used));
+/* 自烧录状态探针（RAM），供 J-Link 读取：见 selflash() 内的赋值
+ * [0] 魔数  [1] flash ID  [2] 固件字节数  [3] CRC(含运行期改动，不能当判据)
+ * [4] image0_flag<<8|image1_flag  [5] active  [6] otp_boot  [7] 本版版本
+ * [8] 活动槽版本  [9] 0x600D00xx 已写 / 0x5C1B0000 版本相同跳过
+ * [10..13] 出厂屏配置记录 0x3a000 前 16 字节  [14..17] EPD Type/Gpio 记录 0x39000 前 16 字节
+ */
+volatile u32 g_flash_dbg[18] __attribute__((used));
+
+/* Cortex-M0 不支持非对齐访问，字节拼装 */
+static u32 rd32(const u8 *p)
+{
+	return (u32)p[0] | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24);
+}
 
 int selflash(int otp_boot)
 {
 	u8 pbuf[256];
 	u32 *p32 = (u32*)pbuf;
+	u8 rec39[16], rec3a[16];
 	int image_addr[2];
 	int image_flag[2];
 
@@ -349,7 +361,8 @@ int selflash(int otp_boot)
 	int id = sf_readid();
 	printk("Flash  ID: %08x\n", id);
 
-	sf_read(0x39000, 16, pbuf);
+	sf_read(0x39000, 16, rec39);
+	memcpy(pbuf, rec39, 16);
 	printk("39000: ");
 	for(int i=0; i<16; i++){
 		printk(" %02x", pbuf[i]);
@@ -361,20 +374,21 @@ int selflash(int otp_boot)
 			pbuf[8], pbuf[9], pbuf[10], pbuf[11], pbuf[12], pbuf[13], pbuf[14], pbuf[15]);
 	}
 
-	sf_read(0x3a000, 16, pbuf);
+	sf_read(0x3a000, 16, rec3a);
+	memcpy(pbuf, rec3a, 16);
 	printk("3a000: ");
 	for(int i=0; i<16; i++){
 		printk(" %02x", pbuf[i]);
 	}
 	printk("\n");
 
-	int xres = *(u16*)(pbuf+10);
-	int yres = *(u16*)(pbuf+12);
+	int xres = (int)((u32)rec3a[10] | ((u32)rec3a[11]<<8));
+	int yres = (int)((u32)rec3a[12] | ((u32)rec3a[13]<<8));
 	if(xres<512 && yres<512){
 		detect_w = xres;
 		detect_h = yres;
-		detect_mode = pbuf[9]? EPD_BWR : EPD_BW;
-		printk("EPD  Res: %dx%d  %d\n", xres, yres, pbuf[9]);
+		detect_mode = rec3a[9]? EPD_BWR : EPD_BW;
+		printk("EPD  Res: %dx%d  %d\n", xres, yres, rec3a[9]);
 	}
 
 	int region_table = (int)&Region$$Table$$Base;
@@ -430,6 +444,11 @@ int selflash(int otp_boot)
 		g_flash_dbg[7] = EPD_VERSION;
 		g_flash_dbg[8] = p32[active*8+7];
 		g_flash_dbg[9] = 0;		/* 写入完成标记：0x600D0000|new_flag */
+		/* 出厂屏配置原始记录，便于换板时直接看清这块屏到底是什么型号/分辨率 */
+		for(int i=0; i<4; i++){
+			g_flash_dbg[10+i] = rd32(rec3a + i*4);
+			g_flash_dbg[14+i] = rd32(rec39 + i*4);
+		}
 
 		if(EPD_VERSION != p32[active*8+7]){
 			// 当前运行的固件与flash中的固件不同

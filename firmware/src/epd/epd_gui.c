@@ -10,9 +10,17 @@
 int fb_w;
 int fb_h;
 
-#define FB_SIZE 4736
+// FB_SIZE = 最大面板的物理字节数：122x250（line_bytes 16）→ 250*16 = 4000
+// 104x212 只用 2756，多出来的不用，够大即可
+#define FB_SIZE 4000
 u8 fb_bw[FB_SIZE];
+#if EPD_SUPPORT_BWR
 u8 fb_rr[FB_SIZE];
+#else
+// 本工程两块面板都是黑白屏，第二缓冲（红）不占 RAM：省 4KB 给字库
+// 所有写入点均已用 scr_mode&EPD_BWR 保护，见 draw_pixel / epd_screen_update / clock_draw
+u8 fb_rr[8];
+#endif
 
 /******************************************************************************/
 
@@ -141,21 +149,32 @@ void draw_qr_code(
 #include "font_bigtime.h"
 #include "font_bigtime62.h"
 #include "font_label14.h"
+#include "font_small16.h"
+#include "font_bigtime84.h"
+#include "font_label16.h"
 
-// 本板 212x104 用四套字：小字（冬青黑体 14px）、超大时间 71px（24 制）、
-// 大时间 62px（12 制，右侧要给「上午/下午/晚上」腾地方）、角标 14px（4 个汉字）
-// font50/font66/sfont16 仅供其他尺寸面板，已从工程剔除以腾出 flash
-const u8 *font_list[4] = {
-	sfont,          // 0 小字（中文/数字/ASCII/℃）
+// 本工程支持两种面板，各用四套字：
+//   104x212（逻辑 212x104）：sfont 14px / 71px(24制) / 62px(12制) / 角标 14px
+//   122x250（逻辑 250x122）：F_SMALL16 16px / 84px(24制) / 72px(12制) / 角标 16px
+// 两套字号按 250/212 = 1.18 等比设计，保证两种屏上物理观感一致
+const u8 *font_list[8] = {
+	sfont,          // 0 小字 14px（中文/数字/ASCII/℃）
 	F_BIGTIME,      // 1 超大时间 71px（24 小时制）
 	F_BIGTIME62,    // 2 大时间 62px（12 小时制，留右侧放角标）
-	F_LABEL14,      // 3 角标：上午/下午/晚上
+	F_LABEL14,      // 3 角标 14px：上午/下午/晚上
+	F_SMALL16,      // 4 小字 16px（122x250 屏）
+	F_BIGTIME84,    // 5 超大时间 84px（24 制，122x250 屏）
+	F_BIGTIME,      // 6 71px（12 制，122x250 屏：84px 加角标会顶出 250 宽）
+	F_LABEL16,      // 7 角标 16px（122x250 屏）
 };
 
 const u8 *current_font = (u8*)sfont;
 
 int select_font(int id)
 {
+	if(id < 0 || id >= 8)
+		id = 0;
+
 	current_font = font_list[id];
 	return 0;
 }
