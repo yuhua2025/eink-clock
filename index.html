@@ -32,6 +32,8 @@
   input[type=number]{flex:1;min-width:0;background:#0f1115;border:1px solid #2b3240;
         color:#e6e8ec;border-radius:9px;padding:10px;font-size:15px;font-family:inherit}
   input[type=file]{display:none}
+  input[type=range]{flex:1;min-width:0;accent-color:#2563eb;height:26px}
+  .mono{font-variant-numeric:tabular-nums;font-weight:600;font-size:13px;color:#e6e8ec}
   .picker{display:block;width:100%;text-align:center;border:1px dashed #3a424f;border-radius:11px;
           padding:22px 10px;color:#8b93a1;font-size:14px;margin-bottom:10px}
   canvas{width:100%;height:auto;display:block;border-radius:8px;background:#fff;margin-bottom:10px;
@@ -108,6 +110,13 @@
     <canvas id="prev" width="212" height="104" class="hide"></canvas>
     <label class="chk"><input type="checkbox" id="dither" checked>抖动 (Floyd–Steinberg)，照片更耐看</label>
     <label class="chk"><input type="checkbox" id="cover" checked>裁剪填满（不勾选则整图留白）</label>
+    <div class="field">
+      <label for="bright">亮度</label>
+      <input id="bright" type="range" min="-64" max="64" value="0">
+      <span id="v-bright" class="mono" style="min-width:2.6em;text-align:right">0</span>
+    </div>
+    <div class="hint">往右更亮（画面更白），往左更暗（更黑）。照片发白没层次就往左拉，
+      糊成一片黑就往右拉。预览画布就是墨水屏实际要显示的 212×104 原始像素，设备端 1:1 点亮。</div>
     <div class="bar"><i id="prog"></i></div>
     <div class="hint">显示图片后时钟会停下不再刷新画面，点「同步时间」即可恢复时钟。</div>
   </div>
@@ -339,11 +348,25 @@ $('file').addEventListener('change', e => {
     img.src = URL.createObjectURL(f);
   }
 }));
+const showBright = () => {
+  const b = +$('bright').value;
+  $('v-bright').textContent = (b > 0 ? '+' : '') + b;
+};
+$('bright').addEventListener('input', () => {
+  showBright();
+  const f = $('file').files[0];
+  if (!f) return;
+  const img = new Image();
+  img.onload = () => renderPreview(img);
+  img.src = URL.createObjectURL(f);
+});
 
 function renderPreview(img) {
   const cv = $('prev'), ctx = cv.getContext('2d');
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
 
+  const W128 = 128;
+  const bias = Math.max(-64, Math.min(64, +$('bright').value || 0));
   const cover = $('cover').checked;
   const s = cover ? Math.max(W / img.width, H / img.height)
                   : Math.min(W / img.width, H / img.height);
@@ -354,7 +377,7 @@ function renderPreview(img) {
   const data = ctx.getImageData(0, 0, W, H).data;
   const gray = new Float32Array(W * H);
   for (let i = 0, p = 0; i < gray.length; i++, p += 4)
-    gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2] + bias;
 
   const bw = new Uint8Array(W * H);       // 1 = 白，0 = 黑
   if ($('dither').checked) {
@@ -362,7 +385,7 @@ function renderPreview(img) {
       for (let x = 0; x < W; x++) {
         const i = y * W + x;
         const old = gray[i];
-        const nw = old < 128 ? 0 : 255;
+        const nw = old < W128 ? 0 : 255;
         bw[i] = nw ? 1 : 0;
         const err = old - nw;
         if (x + 1 < W) gray[i + 1] += err * 7 / 16;
@@ -374,7 +397,7 @@ function renderPreview(img) {
       }
     }
   } else {
-    for (let i = 0; i < gray.length; i++) bw[i] = gray[i] < 128 ? 0 : 1;
+    for (let i = 0; i < gray.length; i++) bw[i] = gray[i] < W128 ? 0 : 1;
   }
 
   // 打包成显存格式：每行 27 字节，MSB 为最左像素，bit=1 白
@@ -398,7 +421,7 @@ function renderPreview(img) {
     im.data[i * 4 + 3] = 255;
   }
   ctx.putImageData(im, 0, 0);
-  log(`已转换为 ${FB} 字节单色位图，分 ${PAGES} 页`);
+  log(`已转换为 ${FB} 字节单色位图（亮度 ${bias > 0 ? '+' : ''}${bias}），分 ${PAGES} 页`);
 }
 
 async function uploadImage() {
@@ -433,6 +456,7 @@ $('btn-format').addEventListener('click', toggleFormat);
 $('btn-cal').addEventListener('click', calibrate);
 $('btn-qr').addEventListener('click', showQR);
 $('btn-img').addEventListener('click', uploadImage);
+showBright();
 $('v-sys').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
 
 log('视口 ' + innerWidth + '×' + innerHeight + '  DPR ' + (window.devicePixelRatio || 1)
