@@ -20,7 +20,7 @@ try:
 except ImportError:
     sys.exit("需要先安装: pip install segno")
 
-URL = sys.argv[1] if len(sys.argv) > 1 else "https://yuhua2025.github.io/eink-clock/"
+URL = sys.argv[1] if len(sys.argv) > 1 else "https://hema-clock.515166.xyz"
 N, QUIET = 31, 1
 
 qr = segno.make(URL, error='l', version=3, boost_error=False)

@@ -3,7 +3,7 @@
 把 2.13 寸盒马墨水屏价签（Dialog DA14585 + HINK-E0213A41-FPC，212×104）改成电子钟的完整项目：
 **固件源码** + **蓝牙控制网页**，都放在这一个仓库里，网页由 GitHub Pages 直接托管。
 
-- 网页（Pages）：**https://yuhua2025.github.io/eink-clock/**
+- 网页（Pages）：**https://hema-clock.515166.xyz/**（自定义域名，已强制 HTTPS）
 - 固件源码：[`firmware/`](firmware/) ｜ 编译与烧录：[`firmware/BUILD.md`](firmware/BUILD.md)
 - 工具脚本：[`tools/`](tools/)（烘焙字体、生成二维码）
 
