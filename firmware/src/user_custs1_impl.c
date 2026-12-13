@@ -192,6 +192,21 @@ int hour=0, minute=0, second=0;
 // 上次对时后，经过的分钟数
 int cal_minute=-1;
 
+/* 是否已经对过时。DA14585 的 RTC 掉电就丢，所以每次上电都得重新对时。
+ * 注意：不能用 year 判断！year 的初值就是 2025，上电即「像已对时」，
+ * 之前用 CLOCK_UNSET() = (year<2024) 做判据，结果上电只闪一次二维码就变 0:00 时钟。
+ * 这个标志在 clock_set()（0x91）里置 1，掉电自然回 0 → 上电一直停在二维码页。 */
+int clock_synced = 0;
+
+/* 配对页模式标志：1 = 画面归二维码所有，保持广播 + 每 30 秒重刷一次二维码。
+ * 进入：上电未对时（clock_synced==0）、网页点「显示配对页」(0xFF03:0x01)
+ * 退出：对时 0x91、切制式 0x90、传图 0xA4、恢复时钟 0xFF03:0x02 */
+int pair_mode = 0;
+
+/* 二维码周期刷新定时器（30 秒一轮），定义在 user_peripheral.c */
+extern void qr_timer_stop(void);
+extern void qr_timer_start(void);
+
 
 //GUIQRLB
 // 来自 pic.py 自动生成的 C 数组
@@ -444,6 +459,11 @@ void clock_set(uint8_t *buf)
 	get_holiday();
 
 	cal_minute = 0;
+
+	/* 对过时了：退出配对页模式，停掉二维码周期刷新 */
+	clock_synced = 1;
+	pair_mode    = 0;
+	qr_timer_stop();
 
 	app_clock_timer_restart();
 }
@@ -964,8 +984,6 @@ void LB_draw()
  * 所以这里逐位搬运，映射与 draw_pixel() 完全一致。
  */
 int pic_mode = 0;		/* 1 = 处于图片模式，时钟定时刷新不再覆盖画面 */
-int pair_mode = 0;		/* 1 = 处于配对页模式：持续广播 + 周期刷新二维码 */
-int qr_ticks = 0;		/* 配对页模式下距离下次刷新还剩几个定时器周期（1 分钟/周期） */
 int pic_pages = 0;		/* 已接收页数，供网页显示进度 */
 
 /* 逻辑像素（网页坐标：x 向右 0..211，y 向下 0..103）写进面板原生显存 */
@@ -1187,17 +1205,18 @@ void user_svc1_ctrl_wr_ind_handler(ke_msg_id_t const msgid,
     printk("Control Point: %02x\n", param->value[0]);
 
     /* 0x01：呼出配对页（二维码页）并占住画面，时钟定时刷新不再覆盖，
-     *       同时进入「配对页模式」：像刚刷完固件那样持续广播 + 周期重刷二维码，
+     *       同时进入「配对页模式」：保持广播 + 每 30 秒重刷一次二维码，
      *       直到下一次对时(0x91)、显示图片(0xA4) 或收到 0x02 才恢复时钟 */
     if(param->value[0]==0x01){
         pic_mode  = 1;
         pair_mode = 1;
-        qr_ticks  = 0;			/* 下一分钟就会再刷一次，之后按周期 */
         QR_draw();
-        user_app_adv_start();	/* 立刻开始广播，不用等 30 秒超时 */
+        user_app_adv_start();	/* 立刻开始广播（配对页模式下发的是永久广播） */
+        qr_timer_start();		/* 30 秒一轮重刷二维码 */
     }else if(param->value[0]==0x02){
         pic_mode  = 0;
         pair_mode = 0;
+        qr_timer_stop();
         clock_draw(DRAW_BT|UPDATE_FAST);
     }
 }
@@ -1225,6 +1244,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 		// 退出图片模式/配对页模式，恢复时钟显示
 		pic_mode = 0;
 		pair_mode = 0;
+		qr_timer_stop();
 		// 更新显示（带蓝牙图标，快速更新模式）
 		clock_draw(DRAW_BT|UPDATE_FAST);
 		// 打印当前时间信息
@@ -1235,6 +1255,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 		/* 图片模式下周期刷新被暂停，不退出这个模式的话切了也看不见任何变化 */
 		pic_mode = 0;
 		pair_mode = 0;
+		qr_timer_stop();
 		clock_draw(DRAW_BT|UPDATE_FAST);
 	}else if(param->value[0]==0x92){
 		int diff_sec;
@@ -1247,6 +1268,7 @@ void user_svc1_long_val_wr_ind_handler(ke_msg_id_t const msgid,
 	}else if(param->value[0]==0xa4){
 		// 图片分页数据（必须在 OTA 的 0xa0+ 判断之前）
 		pair_mode = 0;			/* 画面归图片所有，别再周期刷二维码 */
+		qr_timer_stop();
 		pic_handle((u8*)param->value, param->length);
 	}else if(param->value[0]>=0xa0){
 		// 处理OTA升级命令

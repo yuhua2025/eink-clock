@@ -68,22 +68,54 @@ const volatile u32 epd_version[3] = {0xF9A51379, ~0xF9A51379, EPD_VERSION};
 extern int year,month; // 当前时间变量
 extern int second; // 当前秒数，用于计算到整分钟的剩余时间
 extern int pic_mode;   // 1 = 图片模式（画面归图片所有）
-extern int pair_mode;  // 1 = 配对页模式（持续广播 + 周期刷新二维码）
-extern int qr_ticks;   // 配对页模式下距离下次刷新还剩几个定时器周期
+extern int pair_mode;  // 1 = 配对页模式（保持广播 + 每 30 秒重刷二维码）
+extern int clock_synced; // 1 = 已经对过时（收到过 0x91）
 
-/* 配对页模式下二维码重刷周期（分钟）。1 分钟一刷太费电，5 分钟够用：
- * 墨水屏残影/花屏是刷新失败才有的，正常不会自己坏，刷新只是给个「还活着」的反馈 */
-#define QR_REFRESH_MINUTES  5
+/* 配对页模式下二维码重刷周期（秒）。跟「刚刷完固件」的节奏一致：30 秒一轮。
+ * 注意墨水屏全刷一次约 2 秒，30 秒一刷会看到规律性闪一下，这是正常的。 */
+#define QR_REFRESH_SECONDS  30
+#define QR_REFRESH_TICKS    (QR_REFRESH_SECONDS*100)   /* app_easy_timer 单位 10ms */
 
-/* 时钟是否还没对过时（对过时后 year 会变成当前年份） */
-#define CLOCK_UNSET()  (year < 2024)
+/* 时钟是否还没对过时。必须用 clock_synced，不能用 year ——
+ * year 的初值就是 2025，上电即「像已对时」，会导致二维码只闪一次就变 0:00 时钟 */
+#define CLOCK_UNSET()  (!clock_synced)
 
 /* 调试探针：
  * g_adv_start   = 广播真正启动的次数（user_app_adv_start 里真正下发 GAPM 才加）
  * g_adv_restart = 广播窗口正常超时的次数（30 秒一轮）
- * 两个都卡住不动 = 广播状态机卡死了；g_adv_start 在涨 = 广播确实起来了 */
+ * g_qr_refresh  = 配对页模式下二维码重刷的次数（应每 30 秒 +1）
+ * 都卡住不动 = 状态机卡死了；g_adv_start 在涨 = 广播确实起来了 */
 volatile int g_adv_start   = 0;
 volatile int g_adv_restart = 0;
+volatile int g_qr_refresh  = 0;
+
+/* 二维码周期刷新定时器 */
+static timer_hnd qr_timer_used = EASY_TIMER_INVALID_TIMER;
+
+void qr_timer_stop(void)
+{
+	if(qr_timer_used != EASY_TIMER_INVALID_TIMER){
+		app_easy_timer_cancel(qr_timer_used);
+		qr_timer_used = EASY_TIMER_INVALID_TIMER;
+	}
+}
+
+static void qr_timer_cb(void)
+{
+	qr_timer_used = EASY_TIMER_INVALID_TIMER;
+	if(!pair_mode)
+		return;					/* 已经退出配对页，不再续期 */
+
+	g_qr_refresh++;
+	QR_draw();					/* 整屏重画二维码（全刷，顺便清残影） */
+	qr_timer_used = app_easy_timer(QR_REFRESH_TICKS, qr_timer_cb);
+}
+
+void qr_timer_start(void)
+{
+	qr_timer_stop();
+	qr_timer_used = app_easy_timer(QR_REFRESH_TICKS, qr_timer_cb);
+}
 
 /*
  * 函数定义
@@ -290,15 +322,15 @@ static void app_clock_timer_cb(void)
 	}
 	
 	/* 配对页模式（点了「显示配对页」，或者这块板还没对过时）：
-	 * 像刚刷完固件那样——保持广播，并每隔 QR_REFRESH_MINUTES 分钟重刷一次二维码。
-	 * 画面归二维码所有，这里直接返回，不画时钟。 */
+	 * 像刚刷完固件那样——保持广播，并每 30 秒重刷一次二维码。
+	 * 画面归二维码所有，这里直接返回，不画时钟。
+	 * 注意：二维码重刷由独立的 30 秒定时器 qr_timer 负责，这里只做兜底，
+	 * 防止某些路径下定时器没起来（比如刚上电还没进过 0xFF03）。 */
 	if(pair_mode || CLOCK_UNSET()){
 		pair_mode = 1;
-		if(qr_ticks <= 0){
-			qr_ticks = QR_REFRESH_MINUTES - 1;
+		if(qr_timer_used == EASY_TIMER_INVALID_TIMER){
+			qr_timer_start();
 			QR_draw();
-		}else{
-			qr_ticks--;
 		}
 		user_app_adv_start();
 		return;
@@ -379,14 +411,16 @@ void user_app_on_db_init_complete( void )
 
 	// 绘制时钟（带蓝牙图标+全量更新）并启动广播
 	//clock_draw(DRAW_BT|UPDATE_FULL);
-	/* 刚上电还没对过时：进入配对页模式，之后由时钟定时器周期重刷二维码 + 保持广播，
-	 * 这样「刷完固件后隔一段时间还能扫到、二维码还会重刷」是持续行为，不是只持续 30 秒 */
+	/* 上电必进配对页模式（clock_synced 掉电回 0）：一直显示二维码 + 保持广播 +
+	 * 每 30 秒重刷一次，直到用户对时（0x91）。对过时后才会画时钟。 */
 	if(CLOCK_UNSET()){
 		pair_mode = 1;
-		qr_ticks = QR_REFRESH_MINUTES - 1;
 	}
 	QR_draw();
 	user_app_adv_start();
+	if(pair_mode){
+		qr_timer_start();
+	}
 
 	// 启动时钟定时器，对齐到整分钟
 	app_clock_timer_restart();
@@ -502,8 +536,11 @@ void user_app_adv_undirect_complete(uint8_t status)
 	}
 
 	if(status!=0){
-		if(CLOCK_UNSET()){
+		if(CLOCK_UNSET() || pair_mode){
+			pair_mode = 1;
 			QR_draw();
+			if(qr_timer_used == EASY_TIMER_INVALID_TIMER)
+				qr_timer_start();
 		}else{
 			clock_draw(UPDATE_FLY);
 		}
@@ -536,10 +573,11 @@ void user_app_disconnect(struct gapc_disconnect_ind const *param)
 	 * 原来这条分支不重启广播，结果手机一断就再也搜不到设备 */
 	user_app_adv_start();
 
-	/* 配对页模式下保持二维码（后续由时钟定时器周期刷新），否则按原逻辑刷新画面 */
+	/* 配对页模式下保持二维码（后续由 30 秒定时器周期刷新），否则按原逻辑刷新画面 */
 	if(pair_mode || CLOCK_UNSET()){
 		pair_mode = 1;
 		QR_draw();
+		qr_timer_start();
 	}else if(param->reason==CO_ERROR_REMOTE_USER_TERM_CON){
 		clock_draw(UPDATE_FLY);
 	}
