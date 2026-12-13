@@ -229,11 +229,16 @@ int fb_draw_font_info(int x, int y, const u8 *font_data, int color)
 }
 
 
+/* 缺字探针：最近一个没找到的字形（0 = 没缺过）。
+   原来这里用 printf 打印，会把 newlib 整套 stdio（__sf 312 字节等）拉进链接，
+   RAM 本来就只差几十字节，改成记变量，J-Link 读一下就能看。 */
+volatile u16 g_font_miss = 0;
+
 int fb_draw_font(int x, int y, int ucs, int color)
 {
 	const u8 *font_data = find_font(current_font, ucs);
 	if(font_data==NULL){
-		printf("fb_draw %04x: not found!\n", ucs);
+		g_font_miss = (u16)ucs;
 		return -1;
 	}
 

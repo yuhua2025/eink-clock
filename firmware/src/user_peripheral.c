@@ -67,6 +67,23 @@ const volatile u32 epd_version[3] = {0xF9A51379, ~0xF9A51379, EPD_VERSION};
 
 extern int year,month; // 当前时间变量
 extern int second; // 当前秒数，用于计算到整分钟的剩余时间
+extern int pic_mode;   // 1 = 图片模式（画面归图片所有）
+extern int pair_mode;  // 1 = 配对页模式（持续广播 + 周期刷新二维码）
+extern int qr_ticks;   // 配对页模式下距离下次刷新还剩几个定时器周期
+
+/* 配对页模式下二维码重刷周期（分钟）。1 分钟一刷太费电，5 分钟够用：
+ * 墨水屏残影/花屏是刷新失败才有的，正常不会自己坏，刷新只是给个「还活着」的反馈 */
+#define QR_REFRESH_MINUTES  5
+
+/* 时钟是否还没对过时（对过时后 year 会变成当前年份） */
+#define CLOCK_UNSET()  (year < 2024)
+
+/* 调试探针：
+ * g_adv_start   = 广播真正启动的次数（user_app_adv_start 里真正下发 GAPM 才加）
+ * g_adv_restart = 广播窗口正常超时的次数（30 秒一轮）
+ * 两个都卡住不动 = 广播状态机卡死了；g_adv_start 在涨 = 广播确实起来了 */
+volatile int g_adv_start   = 0;
+volatile int g_adv_restart = 0;
 
 /*
  * 函数定义
@@ -272,13 +289,20 @@ static void app_clock_timer_cb(void)
 		clock_push();
 	}
 	
-    //未进行初始化,则始终展示二维码
-    if(year==2025 && month<=5){
-        // 在2024年2月执行特定操作（占位符）
-        QR_draw();
-        user_app_adv_start();//持续开启广播
-        return;
-    }
+	/* 配对页模式（点了「显示配对页」，或者这块板还没对过时）：
+	 * 像刚刷完固件那样——保持广播，并每隔 QR_REFRESH_MINUTES 分钟重刷一次二维码。
+	 * 画面归二维码所有，这里直接返回，不画时钟。 */
+	if(pair_mode || CLOCK_UNSET()){
+		pair_mode = 1;
+		if(qr_ticks <= 0){
+			qr_ticks = QR_REFRESH_MINUTES - 1;
+			QR_draw();
+		}else{
+			qr_ticks--;
+		}
+		user_app_adv_start();
+		return;
+	}
 
     // 如果是快速更新，更新ADC数据,若电量不足则不继续执行任务
 	if(flags==4){
@@ -355,6 +379,12 @@ void user_app_on_db_init_complete( void )
 
 	// 绘制时钟（带蓝牙图标+全量更新）并启动广播
 	//clock_draw(DRAW_BT|UPDATE_FULL);
+	/* 刚上电还没对过时：进入配对页模式，之后由时钟定时器周期重刷二维码 + 保持广播，
+	 * 这样「刷完固件后隔一段时间还能扫到、二维码还会重刷」是持续行为，不是只持续 30 秒 */
+	if(CLOCK_UNSET()){
+		pair_mode = 1;
+		qr_ticks = QR_REFRESH_MINUTES - 1;
+	}
 	QR_draw();
 	user_app_adv_start();
 
@@ -390,8 +420,18 @@ void user_app_adv_start(void)
 	vbuf[3] = (EPD_VERSION>>8)&0xff;
 	app_add_ad_struct(cmd, vbuf, vbuf[0]+1, 1);
 
-	// 启动带超时的无向广播
-	app_easy_gap_undirected_advertise_with_timeout_start(user_default_hnd_conf.advertise_period, NULL);
+	// 启动广播：配对页模式用「永久广播」，其它模式维持原来的 30 秒一轮
+	if(pair_mode){
+		/* 为什么不用 with_timeout_start 循环重启：
+		 * 超时回调里立刻再发 GAPM_START_ADVERTISE，GAPM 内核还在收尾上一个
+		 * CANCEL，第二次起广播会被丢掉，adv_state 就永远卡在 1，设备再也
+		 * 广播不出去（2026-12-13 实测：g_adv_restart 只涨了 1 就停住）。
+		 * 配对页本来就是临时状态，直接永久广播最省事，也最不容易卡。 */
+		app_easy_gap_undirected_advertise_start();
+	}else{
+		app_easy_gap_undirected_advertise_with_timeout_start(user_default_hnd_conf.advertise_period, NULL);
+	}
+	g_adv_start++;
 	printk("\nuser_app_adv_start! %s\n", adv_name+2);
 }
 
@@ -447,16 +487,26 @@ void user_app_connection(uint8_t connection_idx, struct gapc_connection_req_ind 
 void user_app_adv_undirect_complete(uint8_t status)
 {
 	printk("user_app_adv_undirect_complete: %02x\n", status);
-	// 状态非0表示异常结束，更新广播状态并刷新屏幕
+	g_adv_restart++;		/* 调试探针：广播窗口重启次数，J-Link 可读，用来验证「一直在广播」 */
+
+	/* status==0 是「广播时长到了、正常结束」，非 0 才是异常结束。
+	 * 两种情况广播都已经停了，必须无条件清 adv_state —— 否则后面所有
+	 * user_app_adv_start() 都会被「已在广播中」挡掉，设备再也广播不出去。
+	 * （2026-12-13 实测：点了「显示配对页」再断开连接，30 秒后彻底搜不到设备） */
+	adv_state = 0;
+
+	/* 配对页模式：一直保持可被搜到，直接续上下一轮广播 */
+	if(pair_mode){
+		user_app_adv_start();
+		return;
+	}
+
 	if(status!=0){
-		adv_state = 0;
-		//未进行初始化,则始终展示二维码
-    if(year==2025 && month<=5){
-        // 在2024年2月执行特定操作（占位符）
-        QR_draw();
-    }
-		else
-		clock_draw(UPDATE_FLY);
+		if(CLOCK_UNSET()){
+			QR_draw();
+		}else{
+			clock_draw(UPDATE_FLY);
+		}
 	}
 }
 
@@ -482,19 +532,18 @@ void user_app_disconnect(struct gapc_disconnect_ind const *param)
 	app_connection_idx = -1; // 重置连接索引为无效值
 	adv_state = 0; // 标记为未广播
 
-	// 非远程用户主动断开时，重启广播；否则仅刷新屏幕
-	if(param->reason!=CO_ERROR_REMOTE_USER_TERM_CON){
-		user_app_adv_start();
-	}else{
-		    //未进行初始化,则始终展示二维码
-    if(year==2025 && month<=5){
-        // 在2024年2月执行特定操作（占位符）
-        QR_draw();
-    }
-		else
+	/* 断开后立刻恢复广播：网页点「断开连接」属于远端主动断开（reason 0x13），
+	 * 原来这条分支不重启广播，结果手机一断就再也搜不到设备 */
+	user_app_adv_start();
+
+	/* 配对页模式下保持二维码（后续由时钟定时器周期刷新），否则按原逻辑刷新画面 */
+	if(pair_mode || CLOCK_UNSET()){
+		pair_mode = 1;
+		QR_draw();
+	}else if(param->reason==CO_ERROR_REMOTE_USER_TERM_CON){
 		clock_draw(UPDATE_FLY);
 	}
-
+	/* 其余断开原因：已重广播，画面等下一次定时刷新即可 */
 }
 
 
