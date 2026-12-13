@@ -1,0 +1,13 @@
+# SDK 不入库（13MB，官方自行下载，见 firmware/BUILD.md）
+firmware/sdk/
+# 构建中间产物
+firmware/build/
+firmware/*.bak
+*.bak
+__pycache__/
+.DS_Store
+# 已发布的 workbuddy 应用标记
+*.genie
+*.bak
+*.v*bak
+*.v*bak.bak

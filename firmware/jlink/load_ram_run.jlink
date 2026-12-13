@@ -1,0 +1,12 @@
+si swd
+speed 1000
+device DA14585
+connect
+sleep 50
+halt
+loadbin build/hmcclock.bin 0x07FC0000
+verifybin build/hmcclock.bin 0x07FC0000
+setpc 0x07FC0210
+g
+sleep 12000
+exit

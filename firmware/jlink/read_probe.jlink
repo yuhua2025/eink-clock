@@ -1,0 +1,11 @@
+; 读 selflash 探针：地址每次编译都会漂，先执行
+;   arm-none-eabi-nm build/hmcclock.elf | grep g_flash_dbg
+; 把 0x........ 填到下面 mem32 的第一个参数
+si swd
+speed 1000
+device DA14585
+connect
+sleep 50
+halt
+mem32 0x07fcfd0c 10
+exit
