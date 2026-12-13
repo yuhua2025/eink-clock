@@ -57,6 +57,7 @@
       <button id="btn-time" class="b-time" disabled>同步时间</button>
       <button id="btn-format" class="b-format" disabled>切换时制</button>
       <button id="btn-cal" class="b-cal" disabled>时间校准</button>
+      <button id="btn-qr" class="b-format" disabled>显示配对页</button>
       <button id="btn-img" class="b-img" disabled>显示图片</button>
     </div>
   </div>
@@ -105,7 +106,7 @@
 const SVC = 0xff00, CH_LONG = 0xff01, CH_ADC = 0xff02, CH_CTRL = 0xff03;
 const W = 212, H = 104, LINE = 27, FB = H * LINE, PAGE = 128, PAGES = Math.ceil(FB / PAGE);
 
-let device = null, longValue = null, connected = false;
+let device = null, longValue = null, ctrlPoint = null, connected = false;
 let timeBase = null, timeTimer = null;
 let imgBytes = null;          // 22 页位图数据
 let busy = false;
@@ -118,7 +119,7 @@ const log = (msg, cls) => {
   console.log(msg);
 };
 const pad = n => String(n).padStart(2, '0');
-const setBtns = on => ['btn-time', 'btn-format', 'btn-cal', 'btn-img']
+const setBtns = on => ['btn-time', 'btn-format', 'btn-cal', 'btn-qr', 'btn-img']
   .forEach(id => $(id).disabled = !on || busy);
 
 /* ---------------- 连接 ---------------- */
@@ -134,6 +135,7 @@ async function connect() {
     const server = await device.gatt.connect();
     const service = await server.getPrimaryService(SVC);
     longValue = await service.getCharacteristic(CH_LONG);
+    ctrlPoint = await service.getCharacteristic(CH_CTRL);
     const adc = await service.getCharacteristic(CH_ADC);
 
     const v = await adc.readValue();
@@ -218,6 +220,17 @@ function calcLunar(now) {
   m += mn;
   const y = parseInt(now.toLocaleDateString('zh-CN-u-ca-chinese', { year: 'numeric' }));
   return { year: y, month: m, day };
+}
+
+/* ---------------- 显示配对页 0xFF03 = 0x01 ---------------- */
+async function showQR() {
+  if (busy) return;
+  busy = true; setBtns(true);
+  try {
+    await ctrlPoint.writeValueWithResponse(new Uint8Array([0x01]));
+    log('已呼出配对页，时钟暂停刷新（同步时间可恢复）');
+  } catch (e) { log('呼出失败：' + e.message); }
+  finally { busy = false; setBtns(connected); }
 }
 
 /* ---------------- 切换时制 0x90 ---------------- */
@@ -362,6 +375,7 @@ $('btn-connect').addEventListener('click', () => {
 $('btn-time').addEventListener('click', syncTime);
 $('btn-format').addEventListener('click', toggleFormat);
 $('btn-cal').addEventListener('click', calibrate);
+$('btn-qr').addEventListener('click', showQR);
 $('btn-img').addEventListener('click', uploadImage);
 $('v-sys').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
 
