@@ -57,7 +57,7 @@
 
 // 固件版本号：selflash 只在版本号与 flash 中不同时才写入！
 // 每次改动固件内容后必须递增，否则 RAM 运行后会"版本相同"直接跳过写入。
-#define EPD_VERSION 0xA50f0019
+#define EPD_VERSION 0xA50f001c
 
 
 /*

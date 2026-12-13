@@ -203,9 +203,13 @@ int clock_synced = 0;
  * 退出：对时 0x91、切制式 0x90、传图 0xA4、恢复时钟 0xFF03:0x02 */
 int pair_mode = 0;
 
-/* 二维码周期刷新定时器（30 秒一轮），定义在 user_peripheral.c */
+/* 二维码周期刷新定时器（5 分钟一轮）与广播驱动定时器，定义在 user_peripheral.c */
 extern void qr_timer_stop(void);
 extern void qr_timer_start(void);
+extern void adv_drive_start(void);
+extern int  app_connection_idx;
+extern void user_app_adv_start(void);
+extern void evt_log(u32 code, u32 arg);
 
 
 //GUIQRLB
@@ -1208,11 +1212,18 @@ void user_svc1_ctrl_wr_ind_handler(ke_msg_id_t const msgid,
      *       同时进入「配对页模式」：保持广播 + 每 30 秒重刷一次二维码，
      *       直到下一次对时(0x91)、显示图片(0xA4) 或收到 0x02 才恢复时钟 */
     if(param->value[0]==0x01){
+        evt_log(0x01, 0x01);	/* 事件日志：收到「显示配对页」 */
         pic_mode  = 1;
         pair_mode = 1;
         QR_draw();
-        user_app_adv_start();	/* 立刻开始广播（配对页模式下发的是永久广播） */
-        qr_timer_start();		/* 30 秒一轮重刷二维码 */
+        /* 只有「没连着」时才需要启动广播。
+         * 连着的时候 GAPM 不接受 GAPM_START_ADVERTISE，发了会被拒 →
+         * undirect_complete(status!=0) → 又重发 → ke_msg 死循环把 GAPM 堵死，
+         * 之后断开连接就再也广播不出去。这就是「点配对页→断开→搜不到」的根因。 */
+        if(app_connection_idx == -1)
+            user_app_adv_start();
+        qr_timer_start();		/* 5 分钟一轮重刷二维码 */
+        adv_drive_start();		/* 每 15 秒确认广播还活着，掉线自动拉起 */
     }else if(param->value[0]==0x02){
         pic_mode  = 0;
         pair_mode = 0;

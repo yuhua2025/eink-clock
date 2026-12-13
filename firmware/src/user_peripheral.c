@@ -84,14 +84,64 @@ extern int clock_synced; // 1 = 已经对过时（收到过 0x91）
 /* 调试探针：
  * g_adv_start   = 广播真正启动的次数（user_app_adv_start 里真正下发 GAPM 才加）
  * g_adv_restart = 广播窗口正常超时的次数（30 秒一轮）
- * g_qr_refresh  = 配对页模式下二维码重刷的次数（应每 30 秒 +1）
+ * g_qr_refresh  = 配对页模式下二维码重刷的次数（应每 5 分钟 +1）
  * 都卡住不动 = 状态机卡死了；g_adv_start 在涨 = 广播确实起来了 */
 volatile int g_adv_start   = 0;
 volatile int g_adv_restart = 0;
 volatile int g_qr_refresh  = 0;
 
+/* ---------------------------------------------------------------------------
+ * 事件环形日志：板子没串口，用这个还原「点配对页 → 断开 → 搜不到」的完整时序。
+ * 每条 = (事件码 << 24) | 参数，32 条循环覆盖。J-Link 读 g_evt_log 即可。
+ * ------------------------------------------------------------------------ */
+#define EVT_LOG_N   32
+volatile u32 g_evt_log[EVT_LOG_N];
+volatile u32 g_evt_idx = 0;
+
+#define EVT(code, arg) do{ \
+	g_evt_log[g_evt_idx % EVT_LOG_N] = (((u32)(code))<<24) | (((u32)(arg)) & 0xFFFFFFu); \
+	g_evt_idx++; \
+}while(0)
+
+#define EVT_CTRL      0x01   /* 收到 0xFF03，arg = value[0] */
+#define EVT_DISCONN   0x02   /* 断开连接，arg = reason */
+#define EVT_CONN      0x03   /* 连接建立，arg = conn_idx */
+#define EVT_ADV_BLOCK 0x04   /* user_app_adv_start 被 adv_state 挡掉，arg = adv_state */
+#define EVT_ADV_SEND  0x05   /* user_app_adv_start 真正下发，arg = pair_mode */
+#define EVT_ADV_DONE  0x06   /* undirect_complete，arg = status */
+#define EVT_QR_TICK   0x07   /* 二维码定时器触发 */
+#define EVT_DBINIT    0x08   /* db_init_complete，arg = pair_mode */
+#define EVT_ADV_RETRY 0x09   /* 延迟重试启动广播，arg = 当时 adv_state */
+#define EVT_ADV_DRIVE 0x0A   /* 广播驱动定时器强制刷新，arg = 0 */
+
+/* 供其它文件（user_custs1_impl.c）写事件日志用 */
+void evt_log(u32 code, u32 arg)
+{
+	EVT(code, arg);
+}
+
 /* 二维码周期刷新定时器 */
 static timer_hnd qr_timer_used = EASY_TIMER_INVALID_TIMER;
+
+/* 广播延迟重启定时器。断开连接 / 广播异常结束后不要立刻重发 GAPM_START_ADVERTISE：
+ * 内核还在收尾上一个事件，立刻发会被丢掉，adv_state 就卡在 1 再也广播不出去。
+ * 这正是「点配对页 → 断开 → 搜不到」的根因。 */
+static timer_hnd adv_retry_used = EASY_TIMER_INVALID_TIMER;
+
+/* ---------------------------------------------------------------------------
+ * 广播驱动定时器（配对页模式专用）
+ *
+ * 为什么需要它：实测「永久广播」会在一两分钟后**静默停止** —— GAPM 不再发广播，
+ * 但既不调 undirect_complete 也不置任何标志，adv_state 还是 1，设备就再也搜不到。
+ * 靠回调链自愈是不可能的（根本没有回调）。
+ *
+ * 所以这里用一个独立的 kernel timer 每 15 秒无脑重发一次 START_ADVERTISE：
+ *   - GAPM 正在广播 → 返回 GAP_ERR_COMMAND_DISALLOWED，无副作用，广播保持
+ *   - GAPM 已静默停止 → 重新启动，设备恢复可被搜到
+ * 这个操作是幂等的，所以可以无脑刷。
+ * ------------------------------------------------------------------------ */
+#define ADV_DRIVE_TICKS  1500      /* 15 秒（app_easy_timer 单位 10ms） */
+static timer_hnd adv_drive_used = EASY_TIMER_INVALID_TIMER;
 
 void qr_timer_stop(void)
 {
@@ -107,6 +157,7 @@ static void qr_timer_cb(void)
 	if(!pair_mode)
 		return;					/* 已经退出配对页，不再续期 */
 
+	EVT(EVT_QR_TICK, 0);
 	g_qr_refresh++;
 	QR_draw();					/* 整屏重画二维码（全刷，顺便清残影） */
 	qr_timer_used = app_easy_timer(QR_REFRESH_TICKS, qr_timer_cb);
@@ -116,6 +167,44 @@ void qr_timer_start(void)
 {
 	qr_timer_stop();
 	qr_timer_used = app_easy_timer(QR_REFRESH_TICKS, qr_timer_cb);
+}
+
+/* 100ms 后启动广播：给 GAPM 留出处理断开/取消的时间 */
+static void adv_retry_cb(void)
+{
+	adv_retry_used = EASY_TIMER_INVALID_TIMER;
+	EVT(EVT_ADV_RETRY, adv_state);
+	adv_state = 0;				/* 强制清掉，否则会被「已在广播中」挡住 */
+	user_app_adv_start();
+}
+
+void adv_start_delayed(void)
+{
+	if(adv_retry_used != EASY_TIMER_INVALID_TIMER)
+		app_easy_timer_cancel(adv_retry_used);
+	adv_retry_used = app_easy_timer(10, adv_retry_cb);	/* 10 × 10ms = 100ms */
+}
+
+/* 广播驱动：每 15 秒确认一次广播真的在跑，不在就拉起来 */
+static void adv_drive_cb(void)
+{
+	adv_drive_used = EASY_TIMER_INVALID_TIMER;
+
+	if(pair_mode && app_connection_idx == -1){
+		EVT(EVT_ADV_DRIVE, 0);
+		adv_state = 0;			/* 不信任这个标志，直接重发 */
+		user_app_adv_start();
+	}
+	/* 不配对页模式时不驱动，省电；退出配对页后定时器自己会空转，无害 */
+
+	adv_drive_used = app_easy_timer(ADV_DRIVE_TICKS, adv_drive_cb);
+}
+
+void adv_drive_start(void)
+{
+	if(adv_drive_used != EASY_TIMER_INVALID_TIMER)
+		app_easy_timer_cancel(adv_drive_used);
+	adv_drive_used = app_easy_timer(ADV_DRIVE_TICKS, adv_drive_cb);
 }
 
 /*
@@ -413,14 +502,16 @@ void user_app_on_db_init_complete( void )
 	// 绘制时钟（带蓝牙图标+全量更新）并启动广播
 	//clock_draw(DRAW_BT|UPDATE_FULL);
 	/* 上电必进配对页模式（clock_synced 掉电回 0）：一直显示二维码 + 保持广播 +
-	 * 每 30 秒重刷一次，直到用户对时（0x91）。对过时后才会画时钟。 */
+	 * 每 5 分钟重刷一次，直到用户对时（0x91）。对过时后才会画时钟。 */
 	if(CLOCK_UNSET()){
 		pair_mode = 1;
 	}
+	EVT(EVT_DBINIT, pair_mode);
 	QR_draw();
 	user_app_adv_start();
 	if(pair_mode){
 		qr_timer_start();
+		adv_drive_start();		/* 每 15 秒确认广播还活着 */
 	}
 
 	// 启动时钟定时器，对齐到整分钟
@@ -438,10 +529,29 @@ void user_app_adv_start(void)
 {
 	u8 vbuf[4]; // 版本信息AD结构缓冲区
 
-	// 如果已在广播状态，直接返回
-	if(adv_state)
+	/* ★★★ 连接状态下绝对不能发 START_ADVERTISE ★★★
+	 * 不只是「GAPM 会拒绝」这么简单，更致命的是：
+	 * app_easy_gap_undirected_advertise_start() 内部会
+	 *     ke_state_set(TASK_APP, APP_CONNECTABLE);
+	 * 把 APP task 状态从 APP_CONNECTED 改掉。之后主机真的断开时，
+	 * SDK 的 gapc_disconnect_ind_handler 里 `if (state == APP_CONNECTED)` 不成立，
+	 * 直接走 else 的 ASSERT_ERROR(0)，**我们的 user_app_disconnect 永远不执行**：
+	 *   - app_connection_idx 卡在 0（设备以为自己还连着）
+	 *   - app_env[0].connection_active 永远是 true
+	 *   - 之后所有广播请求都被「已连接」挡掉，设备彻底搜不到
+	 * 这就是「点显示配对页 → 断开连接 → 手机搜不到」的真凶（2026-12-13 定位）。 */
+	if(app_connection_idx != -1){
+		EVT(EVT_ADV_BLOCK, 0xFFFF);
 		return;
+	}
+
+	// 如果已在广播状态，直接返回
+	if(adv_state){
+		EVT(EVT_ADV_BLOCK, adv_state);
+		return;
+	}
 	adv_state = 1; // 标记为正在广播
+	EVT(EVT_ADV_SEND, pair_mode);
 
     // 获取广播命令结构
 	struct gapm_start_advertise_cmd* cmd = app_easy_gap_undirected_advertise_get_active();
@@ -487,6 +597,7 @@ void user_app_connection(uint8_t connection_idx, struct gapc_connection_req_ind 
     if (app_env[connection_idx].conidx != GAP_INVALID_CONIDX)
     {
         app_connection_idx = connection_idx; // 更新连接索引
+		EVT(EVT_CONN, connection_idx);
 
 		// 打印连接参数
 		printk("  interval: %d\n", param->con_interval);
@@ -523,25 +634,33 @@ void user_app_adv_undirect_complete(uint8_t status)
 {
 	printk("user_app_adv_undirect_complete: %02x\n", status);
 	g_adv_restart++;		/* 调试探针：广播窗口重启次数，J-Link 可读，用来验证「一直在广播」 */
+	EVT(EVT_ADV_DONE, status);
 
-	/* status==0 是「广播时长到了、正常结束」，非 0 才是异常结束。
+	/* status==0 是「广播时长到了、正常结束」，非 0 才是异常结束（含启动被 GAPM 拒绝）。
 	 * 两种情况广播都已经停了，必须无条件清 adv_state —— 否则后面所有
 	 * user_app_adv_start() 都会被「已在广播中」挡掉，设备再也广播不出去。
 	 * （2026-12-13 实测：点了「显示配对页」再断开连接，30 秒后彻底搜不到设备） */
 	adv_state = 0;
 
-	/* 配对页模式：一直保持可被搜到，直接续上下一轮广播 */
+	/* 配对页模式：延迟 100ms 再续广播。
+	 * 千万不能在这里立刻 user_app_adv_start() —— 如果刚才是「启动被拒」，
+	 * 立刻重发会再次被拒，形成 ke_msg 死循环，把 GAPM 彻底堵死。
+	 * 只在 status==0（广播窗口正常结束）且未连接时续；status!=0 说明启动被拒
+	 * （很可能已经在广播），交给 adv_drive 定时器去确认，不要在这里重试。 */
 	if(pair_mode){
-		user_app_adv_start();
+		if(status == 0 && app_connection_idx == -1)
+			adv_start_delayed();
 		return;
 	}
 
 	if(status!=0){
-		if(CLOCK_UNSET() || pair_mode){
+		if(CLOCK_UNSET()){
 			pair_mode = 1;
 			QR_draw();
 			if(qr_timer_used == EASY_TIMER_INVALID_TIMER)
 				qr_timer_start();
+			if(app_connection_idx == -1)
+				adv_start_delayed();
 		}else{
 			clock_draw(UPDATE_FLY);
 		}
@@ -559,6 +678,7 @@ void user_app_adv_undirect_complete(uint8_t status)
 void user_app_disconnect(struct gapc_disconnect_ind const *param)
 {
 	printk("user_app_disconnect! reason=%02x\n", param->reason);
+	EVT(EVT_DISCONN, param->reason);
 
     // 取消参数更新请求定时器
     if (app_param_update_request_timer_used != EASY_TIMER_INVALID_TIMER)
@@ -570,15 +690,17 @@ void user_app_disconnect(struct gapc_disconnect_ind const *param)
 	app_connection_idx = -1; // 重置连接索引为无效值
 	adv_state = 0; // 标记为未广播
 
-	/* 断开后立刻恢复广播：网页点「断开连接」属于远端主动断开（reason 0x13），
-	 * 原来这条分支不重启广播，结果手机一断就再也搜不到设备 */
-	user_app_adv_start();
+	/* 断开后恢复广播，但**延迟 100ms**：断开事件刚到时 GAPM 还在收尾，
+	 * 立刻发 GAPM_START_ADVERTISE 会被丢掉，adv_state 卡在 1 → 再也搜不到。
+	 * 这就是「点配对页 → 断开连接 → 手机搜不到」的真正原因。 */
+	adv_start_delayed();
 
-	/* 配对页模式下保持二维码（后续由 30 秒定时器周期刷新），否则按原逻辑刷新画面 */
+	/* 配对页模式下保持二维码（后续由 5 分钟定时器周期刷新），否则按原逻辑刷新画面 */
 	if(pair_mode || CLOCK_UNSET()){
 		pair_mode = 1;
 		QR_draw();
 		qr_timer_start();
+		adv_drive_start();		/* 断开后靠它保证广播不掉线 */
 	}else if(param->reason==CO_ERROR_REMOTE_USER_TERM_CON){
 		clock_draw(UPDATE_FLY);
 	}

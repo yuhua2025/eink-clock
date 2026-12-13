@@ -11,7 +11,7 @@
 | 高分屏 122×250 | 250×122 | 像素密度高 1.18 倍的同尺寸版本 |
 
 - 网页（Pages）：**https://hema-clock.515166.xyz/**（自定义域名，已强制 HTTPS）
-- **固件下载：[Releases](../../releases)** ← 不会编译就直接下 `hmcclock-v1.2.2.bin`（两种屏通用）
+- **固件下载：[Releases](../../releases)** ← 不会编译就直接下 `hmcclock-v1.2.3.bin`（两种屏通用）
 - 刷机教程：[`docs/刷固件.md`](docs/刷固件.md) ｜ 接线图：[`docs/接线图.png`](docs/接线图.png)
 - 固件源码：[`firmware/`](firmware/) ｜ 编译细节：[`firmware/BUILD.md`](firmware/BUILD.md)
 - 效果图全集：[`docs/效果图.md`](docs/效果图.md)
@@ -23,13 +23,14 @@
 
 | 版本 | 固件 | 说明 |
 |---|---|---|
-| v1.2.2 | `hmcclock-v1.2.2.bin`（70,868 B，`EPD_VERSION 0xA50F0019`） | 二维码重刷周期 **30 秒 → 5 分钟**（30 秒太密，屏幕规律性闪动太吵） |
+| v1.2.3 | `hmcclock-v1.2.3.bin`（71,476 B，`EPD_VERSION 0xA50F001C`） | **修「点配对页→断开→搜不到」真凶**：连接状态下调 `advertise_start()` 会把 `TASK_APP` 状态从 `APP_CONNECTED` 改成 `APP_CONNECTABLE`，之后 SDK 把断开事件当异常丢弃，`user_app_disconnect` 永不执行；另加 15 秒广播驱动定时器兜底 |
+| v1.2.2 | `hmcclock-v1.2.2.bin`（70,868 B，`EPD_VERSION 0xA50F0019`） | 二维码重刷周期 30 秒 → 5 分钟（30 秒太密，屏幕规律性闪动太吵） |
 | v1.2.1 | `hmcclock-v1.2.1.bin`（70,868 B，`EPD_VERSION 0xA50F0018`） | **上电一直停在二维码页**：用 `clock_synced` 取代 `year<2024` 判断（`year` 初值就是 2025，上电即「像已对时」，导致二维码只闪一次就变 0:00 时钟） |
 | v1.2.0 | `hmcclock-v1.2.0.bin`（70,724 B，`EPD_VERSION 0xA50F0017`） | 修配对页掉线 bug（`adv_state` 卡死 + 永久广播），但二维码 5 分钟一刷、且上电会误判为已对时 |
 | v1.1.0 | `hmcclock-v1.1.0.bin`（73,036 B，`EPD_VERSION 0xA50F0016`） | **两种面板通用**：新增 250×122 高分屏版式（16px 行高 / 84px 大字）、图片通道自动识别面板尺寸、配对页整组居中 |
 | v1.0.0 | `hmcclock-v1.0.0.bin`（58,356 B，`EPD_VERSION 0xA50F0014`） | 首个正式版，仅支持 212×104：三行版式、图片通道、12/24 小时制（含上午/下午/晚上） |
 
-五个版本在 Releases 里同时保留，v1.0.0 适合只想要普通屏、体积更小的场景。
+六个版本在 Releases 里同时保留，v1.0.0 适合只想要普通屏、体积更小的场景。
 
 刷法见 [`docs/刷固件.md`](docs/刷固件.md)，四步：`loadbin` 进 RAM → `setpc + g` 运行 → 等 30 秒自烧录 → 断电冷启动。
 
@@ -104,7 +105,7 @@
 > 必须用 **Chrome / Edge**（Web Bluetooth 只有 Chromium 系支持），iOS Safari 不行；
 > 页面需在 `https` 或 `localhost` 下打开。显示图片或配对页后时钟会暂停刷新，点「同步时间」恢复。
 >
-> **配对页模式（v1.2.2）**：**上电默认就停在二维码页**（RTC 掉电丢时间，必须重新对时），
+> **配对页模式（v1.2.3）**：**上电默认就停在二维码页**（RTC 掉电丢时间，必须重新对时），
 > 设备一直保持广播（手机随时能扫到），二维码每 **5 分钟**自动重刷一次；此时断开连接也不会掉线。
 > 对时成功后自动切回时钟。想手动呼出：网页点「显示配对页」。
 
