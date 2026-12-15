@@ -349,7 +349,8 @@ void user_app_init(void)
 	adv_state = 0; // 初始化为未广播状态
 	fspi_config(0x00030605); // 配置FSPI接口
 
-	selflash(otp_boot); // 根据OTP启动数据执行自闪存操作
+	selflash(0x1234a5a5); // 强制走 OTP 分支：新批次板 OTP 未烧 0x1234a5a5 标志，
+	                      // 不强制则 selfflash 永不触发；已刷板版本相同会自动跳过，无副作用
 
 	// 初始化EPD屏幕（2.13黑白屏，6个测试点）
 	epd_hw_init(0x23200700, 0x05210006, detect_w, detect_h, detect_mode | ROTATE_3);

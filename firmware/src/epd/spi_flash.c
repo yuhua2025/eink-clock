@@ -110,6 +110,29 @@ int sf_readid(void)
 	return (mid<<8)|pid;
 }
 
+/* flash 引脚自动扫描：新批次价签 flash 不一定接在 0x00030605(clk=P0_0/cs=P0_3/
+ * di=P0_6/do=P0_5) 上，读 ID 全 F 时在 P0_0..P0_11 内四线全排列，
+ * 命中已知 flash ID 0xA112 即采用。11880 组合全程 <1s，发生在 BLE 启动前。
+ * 所用映射记录在 g_fspi_word（J-Link nm 取地址可读）。 */
+volatile u32 g_fspi_word __attribute__((used));
+
+static u32 fspi_scan(void)
+{
+	for(int clk=0; clk<12; clk++)
+	for(int cs=0; cs<12; cs++){ if(cs==clk) continue;
+	for(int di=0; di<12; di++){ if(di==clk||di==cs) continue;
+	for(int doi=0; doi<12; doi++){ if(doi==clk||doi==cs||doi==di) continue;
+		u32 w = ((u32)clk<<24)|((u32)cs<<16)|((u32)di<<8)|doi;
+		fspi_config(w);
+		fspi_init();
+		if(sf_readid()==0xA112){
+			g_fspi_word = w;
+			return w;
+		}
+	}}}
+	return 0;
+}
+
 int sf_status(int id)
 {
 	int status;
@@ -160,15 +183,22 @@ int sf_wen(int en)
 	return 0;
 }
 
+extern volatile u32 g_flash_dbg[18];	/* 定义在下方 selflash 附近；前置声明供 sf_wait 报超时 */
+
 int sf_wait(void)
 {
 	int status;
+	int guard = 4000000;	/* 超时保护：正常擦除最长 400ms，够用；卡死时跳出防固件假死 */
 
 	while(1){
 		status = sf_status(0);
 		if((status&1)==0)
 			break;
 		fspi_delay();
+		if(--guard == 0){
+			g_flash_dbg[9] = 0xDEAD0001;	/* WIP 轮询超时：flash 通信异常 */
+			break;
+		}
 	}
 
 	status |= sf_status(1)<<8;
@@ -359,7 +389,16 @@ int selflash(int otp_boot)
 
 	fspi_init();
 	int id = sf_readid();
+	if(id==0xFFFF || id==0x0000){
+		u32 w = fspi_scan();
+		if(w){
+			fspi_init();
+			id = sf_readid();	/* 用扫描命中的映射复核 */
+		}
+	}
 	printk("Flash  ID: %08x\n", id);
+	g_flash_dbg[0] = 0xF1A5F1A5;	/* 探针赋值前置：进入 selfflash 即标记，卡死时可定位阶段 */
+	g_flash_dbg[1] = id;
 
 	sf_read(0x39000, 16, rec39);
 	memcpy(pbuf, rec39, 16);
